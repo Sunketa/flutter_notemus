@@ -153,4 +153,153 @@ void main() {
     expect(noteXs(on, 0), noteXs(off, 0));
     expect(barlineXs(on, 0), barlineXs(off, 0));
   });
+
+  // The painted barlines are the first staff's, drawn down the whole system, so
+  // barline clearance is theirs against every staff's ink.
+
+  Rest rest(DurationType d) => Rest(duration: MusicDuration(d));
+  List<Note> quarters(String step, int octave) =>
+      [for (var i = 0; i < 4; i++) n(step, octave, DurationType.quarter)];
+
+  /// The x of every element on every staff.
+  List<List<double>> allXs(GrandStaffPainter p) => [
+        for (final staff in p.alignedSystem(0))
+          [for (final e in staff) e.position.dx],
+      ];
+
+  /// The drawn barline closing bar [barIndex] keeps its margins on every staff.
+  void expectDrawnBarlineClears(GrandStaffPainter p, int barIndex) {
+    final bar = p
+        .alignedSystem(0)
+        .first
+        .where((e) => e.element is Barline)
+        .elementAt(barIndex);
+    for (final staff in p.alignedSystem(0)) {
+      final events = [
+        for (final e in staff)
+          if (e.element is Note || e.element is Rest) e,
+      ];
+      final before = events.lastWhere((e) => e.onset < bar.onset - 1e-9);
+      final after = events.firstWhere((e) => e.onset >= bar.onset - 1e-9);
+      expect(bar.position.dx - before.position.dx,
+          greaterThanOrEqualTo(2.0 * ss - 1e-6));
+      expect(after.position.dx - bar.position.dx,
+          greaterThanOrEqualTo(0.6 * ss - 1e-6));
+    }
+  }
+
+  test(
+      'the drawn barline is measured against every staff, not each staff '
+      'against its own', () {
+    // The bass's own barline sits far left of its bar-2 whole rest, so after
+    // the remap it crowds the last quarter. That barline is never painted.
+    GrandStaffPainter build(bool proportional) => paint(
+          [
+            bar(first: true, quarters('C', 5)),
+            bar([n('C', 5, DurationType.whole)]),
+          ],
+          [
+            bar(first: true, clef: ClefType.bass, quarters('C', 3)),
+            bar([rest(DurationType.whole)]),
+          ],
+          proportional: proportional,
+          width: 4000,
+        );
+    final on = build(true);
+    expect(allXs(on), isNot(allXs(build(false))));
+    expectDrawnBarlineClears(on, 0);
+  });
+
+  test('a layout where the drawn barline WOULD hit bass ink still rejects', () {
+    // The treble's barline keeps its share of a whole note's gap, so under one
+    // rate it lands about three quarters of the way through bar 1. Every
+    // staff's own barline clears, but the painted one does not clear the bass:
+    // [half, quarter, quarter] puts it left of the last quarter, and two halves
+    // put it right of the second half by less than 2.0 staff spaces.
+    for (final bassBar in [
+      [
+        n('C', 3, DurationType.half),
+        n('C', 3, DurationType.quarter),
+        n('C', 3, DurationType.quarter),
+      ],
+      [n('C', 3, DurationType.half), n('C', 3, DurationType.half)],
+    ]) {
+      GrandStaffPainter build(bool proportional) => paint(
+            [
+              bar(first: true, [n('C', 5, DurationType.whole)]),
+              bar([n('C', 5, DurationType.whole)]),
+            ],
+            [
+              bar(first: true, clef: ClefType.bass, bassBar),
+              bar([n('C', 3, DurationType.whole)]),
+            ],
+            proportional: proportional,
+            width: 4000,
+          );
+      expect(allXs(build(true)), allXs(build(false)),
+          reason: '${bassBar.length} bass notes');
+    }
+  });
+
+  test('note-to-note clearance is still measured per staff', () {
+    // Only the bass is too dense (sixteen 32nds under a whole note), and it is
+    // dense at the start, so both barline margins hold.
+    GrandStaffPainter build(bool proportional) => paint(
+          [bar(first: true, [n('C', 5, DurationType.whole)])],
+          [
+            bar(first: true, clef: ClefType.bass, [
+              for (var i = 0; i < 16; i++)
+                n('D', 3, DurationType.thirtySecond),
+              n('C', 3, DurationType.half),
+            ]),
+          ],
+          proportional: proportional,
+          width: 420,
+        );
+    expect(allXs(build(true)), allXs(build(false)));
+  });
+
+  test('a single-staff layout behaves exactly as it does at c8a48fc', () {
+    // Positions recorded from c8a48fc: one system that adopts the proportional
+    // grid, and one that declines it.
+    List<double> xs(List<MusicalElement> secondBar) {
+      final p = GrandStaffPainter(
+        staffGroup: StaffGroup(bracket: BracketType.brace, staves: [
+          Staff(measures: [
+            bar(first: true, [
+              n('C', 5, DurationType.half),
+              n('D', 5, DurationType.quarter),
+              n('F', 5, DurationType.quarter),
+            ]),
+            bar(secondBar),
+          ]),
+        ]),
+        staffSpace: ss,
+        metadata: metadata,
+        availableWidth: 4000,
+        theme: const MusicScoreTheme(),
+        proportionalSpacing: true,
+        measuresPerSystem: 2,
+      );
+      return [
+        for (final e in p.alignedSystem(0).first)
+          if (e.element is Note || e.element is Barline) e.position.dx,
+      ];
+    }
+
+    void expectXs(List<double> actual, List<double> recorded) {
+      expect(actual.length, recorded.length);
+      for (var i = 0; i < actual.length; i++) {
+        expect(actual[i], closeTo(recorded[i], 0.001), reason: 'element $i');
+      }
+    }
+
+    expectXs(xs(quarters('G', 5)), const [
+      116.208, 223.187, 276.677, 310.148, //
+      330.166, 383.656, 437.146, 490.635, 544.125,
+    ]);
+    expectXs(xs([n('G', 5, DurationType.whole)]), const [
+      116.208, 189.165, 245.325, 295.485, 325.485, 381.741, //
+    ]);
+  });
 }

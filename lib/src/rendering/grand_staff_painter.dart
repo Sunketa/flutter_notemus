@@ -101,10 +101,10 @@ class GrandStaffPainter extends CustomPainter {
   /// share of the gap before that note.
   ///
   /// A system where one rate would set two note centres on a staff closer
-  /// than 1.4 staff spaces, a barline closer than 2.0 after the note before
-  /// it, or a note closer than 0.6 after a barline (each never stricter than
-  /// the engraved gap) keeps engraved spacing. Accidentals and dots are not
-  /// measured. Off by default.
+  /// than 1.4 staff spaces, the drawn barline closer than 2.0 after the note
+  /// before it on any staff, or a note on any staff closer than 0.6 after the
+  /// drawn barline (each never stricter than the engraved gap) keeps engraved
+  /// spacing. Accidentals and dots are not measured. Off by default.
   final bool proportionalSpacing;
 
   /// Fixed number of measures on every system. Null (the default) or a value
@@ -785,28 +785,46 @@ class GrandStaffPainter extends CustomPainter {
 
   /// Whether [remap] keeps every staff's ink clear, after the margins web's
   /// time ruler uses (AB#5394): note centres on one staff at least
-  /// [_kMinNoteGap] apart, a barline at least [_kBeforeBarline] after the note
-  /// before it and at least [_kAfterBarline] before the note after it. A gap
-  /// engraving itself made smaller is held only to its engraved width, so
-  /// this check is never stricter than engraving.
+  /// [_kMinNoteGap] apart, and on every staff at least [_kBeforeBarline]
+  /// between a note and the barline after it and [_kAfterBarline] between a
+  /// barline and the note after it.
+  ///
+  /// The barlines measured are the ones painted: the first staff's (see
+  /// [_systemBarlines]), which span every staff. A staff's own barlines are
+  /// never ink, and where [barlinesYieldToNotes] moved them they differ from
+  /// staff to staff.
+  ///
+  /// A gap engraving itself made smaller is held only to its engraved width, so
+  /// this check is never stricter than engraving. A barline gap can span two
+  /// staves, whose own X are not comparable, so its engraved width is read from
+  /// [engravedX]: the engraved shared grid.
   bool _clears(
     List<_StaffLayout> layouts,
     double Function(int staff, double x) remap,
+    double Function(int staff, double x) engravedX,
   ) {
+    final drawnBarlines = [
+      for (final pe in layouts.first.elements)
+        if (pe.element is Barline) (staff: 0, pe: pe),
+    ];
     for (var s = 0; s < layouts.length; s++) {
       final items = [
+        ...drawnBarlines,
         for (final pe in layouts[s].elements)
           if ((pe.element is Note && !(pe.element as Note).isGraceNote) ||
               pe.element is Rest ||
               pe.element is Chord ||
-              pe.element is Tuplet ||
-              pe.element is Barline)
-            pe,
-      ]..sort((x, y) => x.position.dx.compareTo(y.position.dx));
+              pe.element is Tuplet)
+            (staff: s, pe: pe),
+      ]..sort((x, y) => engravedX(x.staff, x.pe.position.dx)
+          .compareTo(engravedX(y.staff, y.pe.position.dx)));
       for (var i = 1; i < items.length; i++) {
         final prev = items[i - 1], cur = items[i];
-        final prevBar = prev.element is Barline, curBar = cur.element is Barline;
-        if (!prevBar && !curBar && (cur.onset - prev.onset).abs() < 1e-9) {
+        final prevBar = prev.pe.element is Barline;
+        final curBar = cur.pe.element is Barline;
+        if (!prevBar &&
+            !curBar &&
+            (cur.pe.onset - prev.pe.onset).abs() < 1e-9) {
           continue; // simultaneous voices share an x by design
         }
         final need = curBar
@@ -814,8 +832,12 @@ class GrandStaffPainter extends CustomPainter {
             : prevBar
                 ? _kAfterBarline
                 : _kMinNoteGap;
-        final engraved = cur.position.dx - prev.position.dx;
-        final gap = remap(s, cur.position.dx) - remap(s, prev.position.dx);
+        final engraved = prevBar || curBar
+            ? engravedX(cur.staff, cur.pe.position.dx) -
+                engravedX(prev.staff, prev.pe.position.dx)
+            : cur.pe.position.dx - prev.pe.position.dx;
+        final gap = remap(cur.staff, cur.pe.position.dx) -
+            remap(prev.staff, prev.pe.position.dx);
         final floor = need * staffSpace;
         if (gap + 1e-6 < (engraved < floor ? engraved : floor)) return false;
       }
@@ -900,7 +922,11 @@ class GrandStaffPainter extends CustomPainter {
           for (final anchors in timed)
             anchors.isEmpty ? null : _remapper(anchors, proportional),
         ];
-        if (_clears(layouts, (s, x) => timedRemaps[s]?.call(x) ?? x)) {
+        if (_clears(
+          layouts,
+          (s, x) => timedRemaps[s]?.call(x) ?? x,
+          (s, x) => remaps[s]?.call(x) ?? x,
+        )) {
           remaps = timedRemaps;
         }
       }
