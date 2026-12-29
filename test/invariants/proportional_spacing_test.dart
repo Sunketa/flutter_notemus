@@ -320,6 +320,12 @@ void main() {
       for (final e in p.alignedSystem(0)[1])
         if (e.element is Note) e,
     ];
+    // The line stops 0.6 staff spaces short of the leftmost ink: the other
+    // staff's whole rest, centred on the downbeat.
+    final thin =
+        metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
+    final restHalf =
+        metadata.getGlyphAdvanceWidth('restWhole')! / 2 * ss;
     // Bar 9 spans onsets 8 to 9.
     for (var onset = 9.0; onset < 15.5; onset += 1) {
       final last = bass.lastWhere((e) => e.onset < onset - 1e-9);
@@ -331,7 +337,8 @@ void main() {
         expect(barline.position.dx, greaterThan(last.position.dx),
             reason: reason);
         expect(barline.position.dx, lessThan(next.position.dx), reason: reason);
-        expect(barline.position.dx, closeTo(next.position.dx - 0.6 * ss, 0.01),
+        expect(barline.position.dx + thin / 2,
+            closeTo(next.position.dx - restHalf - 0.6 * ss, 0.01),
             reason: reason);
       }
     }
@@ -437,7 +444,9 @@ void main() {
         .firstWhere((e) => e.element is Barline);
     final downbeat = noteXs(p, 0)[4];
     // The second line is drawn 0.45 staff spaces right of the first.
-    expect(downbeat - (barline.position.dx + 0.45 * ss),
+    final thin =
+        metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
+    expect(downbeat - (barline.position.dx + 0.45 * ss + thin / 2),
         closeTo(0.6 * ss, 0.01));
   });
 
@@ -459,7 +468,7 @@ void main() {
     }
 
     expectXs(xs(single(quarters('G', 5))), const [
-      116.208, 223.187, 276.677, 330.166 - 0.6 * ss, //
+      116.208, 223.187, 276.677, 330.166 - (0.6 + 0.08) * ss, //
       330.166, 383.656, 437.146, 490.635, 544.125,
     ]);
     expectXs(
@@ -474,5 +483,206 @@ void main() {
       )),
       const [116.208, 189.165, 244.725, 288.223, 338.383, 368.383, 424.639],
     );
+  });
+
+  // The two tests below share no input with the placement: they rebuild what
+  // is painted from the glyphs' SMuFL bounding boxes and the renderers'
+  // offsets, not from `elementLeftExtent` or the painter's spacing margins.
+
+  /// The horizontal band of each line painted for the barline at [x].
+  List<(double, double)> barlineBands(BarlineType type, double x) {
+    final thin =
+        metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
+    final thick =
+        metadata.getEngravingDefault('thickBarlineThickness', 0.5) * ss;
+    (double, double) band(double centre, double width) =>
+        (centre - width / 2, centre + width / 2);
+    return switch (type) {
+      BarlineType.final_ || BarlineType.lightHeavy => [
+          band(x, thin),
+          band(x + thin * 0.5 + ss * 0.45 + thick * 0.5, thick),
+        ],
+      BarlineType.double => [band(x, thin), band(x + ss * 0.45, thin)],
+      _ => [band(x, thin)],
+    };
+  }
+
+  /// The horizontal bands of ink painted for [e]: noteheads and accidentals
+  /// are drawn from their origin, rests and dynamics are centred on it, and a
+  /// fermata is centred on the notehead at 0.85 size.
+  ///
+  /// Text (expression, tempo, lyrics) is not listed: tests render it in the
+  /// Ahem font, so its geometry here is not what a reader sees. Text geometry
+  /// is therefore NOT validated against barlines.
+  List<(double, double)> inkBands(PositionedElement e) {
+    final x = e.position.dx;
+    final element = e.element;
+    if (element is Note) {
+      final head = metadata
+          .getGlyphInfo(element.duration.type.glyphName)!
+          .boundingBox!;
+      final bands = [(x + head.bBoxSwX * ss, x + head.bBoxNeX * ss)];
+      final name = element.pitch.accidentalGlyph;
+      if (name != null) {
+        final box = metadata.getGlyphInfo(name)!.boundingBox!;
+        final cutOut = metadata
+                .getGlyphAnchor(element.duration.type.glyphName, 'cutOutNW')
+                ?.dx ??
+            0;
+        final origin = x + (-(box.width + 0.25) + (cutOut > 0 ? cutOut : 0)) * ss;
+        bands.add((origin + box.bBoxSwX * ss, origin + box.bBoxNeX * ss));
+      }
+      if (element.ornaments.any((o) => o.type == OrnamentType.fermata)) {
+        // Drawn with its bbox centre on the notehead centre, offset in full
+        // staff spaces while the glyph itself is scaled to 0.85.
+        final fermata = metadata.getGlyphInfo('fermataAbove')!.boundingBox!;
+        final origin =
+            x + ((head.bBoxSwX + head.bBoxNeX) / 2 - fermata.centerX) * ss;
+        bands.add((
+          origin + fermata.bBoxSwX * 0.85 * ss,
+          origin + fermata.bBoxNeX * 0.85 * ss,
+        ));
+      }
+      return bands;
+    }
+    if (element is Rest) {
+      final box = metadata
+          .getGlyphInfo(element.duration.type == DurationType.whole
+              ? 'restWhole'
+              : 'restQuarter')!
+          .boundingBox!;
+      return [(x - box.width / 2 * ss, x + box.width / 2 * ss)];
+    }
+    if (element is Dynamic) {
+      const glyphs = {DynamicType.p: 'dynamicPiano', DynamicType.f: 'dynamicForte'};
+      final name = glyphs[element.type]!;
+      final box = metadata.getGlyphInfo(name)!.boundingBox!;
+      final origin = x - metadata.getGlyphAdvanceWidth(name)! / 2 * ss;
+      return [(origin + box.bBoxSwX * ss, origin + box.bBoxNeX * ss)];
+    }
+    return const [];
+  }
+
+  Note sharp(String s, int o, DurationType d) => Note(
+      pitch: Pitch(step: s, octave: o, alter: 1), duration: MusicDuration(d));
+
+  /// Every downbeat that can put ink beside a barline: an accidental, a rest,
+  /// a fermata, a dynamic on the top staff, and a double and an interior final
+  /// barline.
+  GrandStaffPainter crowdedDownbeats() => GrandStaffPainter(
+        staffGroup: StaffGroup(bracket: BracketType.brace, staves: [
+          Staff(measures: [
+            bar(first: true, quarters('C', 5)),
+            bar([
+              sharp('F', 5, DurationType.quarter),
+              n('G', 5, DurationType.quarter),
+              n('A', 5, DurationType.half),
+              Barline(type: BarlineType.double),
+            ]),
+            bar([
+              Dynamic(type: DynamicType.p),
+              ...quarters('D', 5),
+              Barline(type: BarlineType.lightHeavy),
+            ]),
+            bar([Dynamic(type: DynamicType.f), ...quarters('E', 5)]),
+          ]),
+          Staff(measures: [
+            bar(first: true, clef: ClefType.bass, quarters('C', 3)),
+            bar([rest(DurationType.quarter), ...quarters('D', 3).take(3)]),
+            bar([sharp('F', 3, DurationType.whole)]),
+            bar([
+              Note(
+                pitch: const Pitch(step: 'E', octave: 3),
+                duration: const MusicDuration(DurationType.quarter),
+                ornaments: [Ornament(type: OrnamentType.fermata)],
+              ),
+              ...quarters('E', 3).take(3),
+            ]),
+          ]),
+        ]),
+        staffSpace: ss,
+        metadata: metadata,
+        availableWidth: 4000,
+        theme: const MusicScoreTheme(),
+        proportionalSpacing: true,
+        measuresPerSystem: 4,
+      );
+
+  /// Asserts no painted barline line crosses or touches any painted ink in
+  /// [p]: zero clearance is a failure.
+  void expectNoInkCrossed(GrandStaffPainter p) {
+    final staves = p.alignedSystem(0);
+    final crossed = <String>[];
+    for (final bar in staves.first.where((e) => e.element is Barline)) {
+      final type = (bar.element as Barline).type;
+      for (final (left, right) in barlineBands(type, bar.position.dx)) {
+        for (var s = 0; s < staves.length; s++) {
+          for (final e in staves[s]) {
+            for (final (inkLeft, inkRight) in inkBands(e)) {
+              final overlap = (right < inkRight ? right : inkRight) -
+                  (left > inkLeft ? left : inkLeft);
+              if (overlap > -1e-6) {
+                crossed.add('barline ${bar.onset} $type crosses '
+                    '${e.element.runtimeType} ${e.onset} staff $s by '
+                    '${overlap.toStringAsFixed(2)}');
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(crossed, isEmpty);
+  }
+
+  test('no painted barline line intersects any painted ink', () {
+    final p = crowdedDownbeats();
+    // On the time grid: one rate for every bass note.
+    final bass = [
+      for (final e in p.alignedSystem(0)[1])
+        if (e.element is Note) e,
+    ];
+    final rate = (bass.last.position.dx - bass.first.position.dx) /
+        (bass.last.onset - bass.first.onset);
+    for (final note in bass) {
+      expect(
+          note.position.dx,
+          closeTo(
+              bass.first.position.dx + (note.onset - bass.first.onset) * rate,
+              0.01));
+    }
+    expectNoInkCrossed(p);
+  });
+
+  test('a dynamic stays on the side of the barline the engraver put it on', () {
+    // Clavara o1: a direction closing a whole-bar rest is engraved ahead of
+    // the centred rest, so the time remap carries it into the bar before.
+    GrandStaffPainter build(bool proportional) => paint(
+          [
+            bar(first: true, [rest(DurationType.whole)]),
+            bar([rest(DurationType.whole), Dynamic(type: DynamicType.p)]),
+            bar(quarters('C', 5)),
+          ],
+          [
+            bar(first: true, clef: ClefType.bass, quarters('C', 3)),
+            bar(quarters('D', 3)),
+            bar(quarters('E', 3)),
+          ],
+          proportional: proportional,
+          width: 4000,
+        );
+    for (final proportional in [false, true]) {
+      final top = build(proportional).alignedSystem(0).first;
+      final barlines = [
+        for (final e in top)
+          if (e.element is Barline) e.position.dx,
+      ];
+      final dynamic_ = top.singleWhere((e) => e.element is Dynamic);
+      final reason = 'proportional: $proportional';
+      expect(dynamic_.position.dx, greaterThan(barlines[0]), reason: reason);
+      expect(dynamic_.position.dx, lessThan(barlines[1]), reason: reason);
+    }
+    // And the system did adopt the time grid.
+    expect(allXs(build(true)), isNot(allXs(build(false))));
+    expectNoInkCrossed(build(true));
   });
 }

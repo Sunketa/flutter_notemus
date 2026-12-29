@@ -45,7 +45,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
         continue;
       }
 
-      final glyphName = _getOrnamentGlyph(ornament.type);
+      final glyphName = ornamentGlyphName(ornament.type);
       if (glyphName == null) continue;
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
@@ -145,7 +145,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
         continue;
       }
 
-      final glyphName = _getOrnamentGlyph(ornament.type);
+      final glyphName = ornamentGlyphName(ornament.type);
       if (glyphName == null) continue;
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
@@ -421,7 +421,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
     return StaffPositionCalculator.stemUpFor(staffPosition);
   }
 
-  String? _getOrnamentGlyph(OrnamentType type) {
+  static String? ornamentGlyphName(OrnamentType type) {
     const ornamentGlyphs = {
       OrnamentType.trill: 'ornamentTrill',
       OrnamentType.trillFlat: 'ornamentTrillFlat',

@@ -16,6 +16,8 @@ import '../layout/layout_engine.dart';
 import '../smufl/smufl_metadata_loader.dart';
 import '../theme/music_score_theme.dart';
 import 'renderers/bracket_renderer.dart';
+import 'renderers/ornament_renderer.dart';
+import 'renderers/symbol_and_text_renderer.dart';
 import 'staff_coordinate_system.dart';
 import 'staff_position_calculator.dart';
 import 'staff_renderer.dart';
@@ -792,7 +794,12 @@ class GrandStaffPainter extends CustomPainter {
   /// A barline that is not an anchor (an event on its staff shares its onset)
   /// is placed from its musical time: interpolating it between the neighbouring
   /// anchors' engraved x puts it inside the preceding bar when those are whole
-  /// bar rests (AB#7110).
+  /// bar rests (AB#7110). Its rightmost line stops [_kAfterBarline] short of
+  /// the leftmost ink on any staff at that onset (an accidental or a centred
+  /// rest reaches left of its origin), because one line crosses every staff.
+  ///
+  /// Everything else that takes no time (a dynamic, a grace note) stays between
+  /// the two barlines it was engraved between, its ink clear of the first.
   double Function(int staff, PositionedElement pe) _timedPlacement(
     List<_StaffLayout> layouts,
     List<List<({double onset, double x})>> timed,
@@ -809,18 +816,130 @@ class GrandStaffPainter extends CustomPainter {
             if (_isEvent(pe.element)) _onsetKey(pe.onset),
         },
     ];
+    final leftExtents = <double, double>{};
+    for (final layout in layouts) {
+      for (final pe in layout.elements) {
+        if (!_isEvent(pe.element)) continue;
+        var extent = layout.engine.elementLeftExtent(pe.element);
+        final ornament = _ornamentLeftInk(pe.element);
+        if (ornament > extent) extent = ornament;
+        final key = _onsetKey(pe.onset);
+        if (extent > (leftExtents[key] ?? 0.0)) leftExtents[key] = extent;
+      }
+    }
+    final barlines = [
+      for (final l in layouts)
+        [
+          for (final pe in l.elements)
+            if (pe.element is Barline) pe,
+        ],
+    ];
     final rate = (grid.shared.last - grid.shared.first) /
         (grid.onsets.last - grid.onsets.first);
+
+    double remapped(int s, PositionedElement pe) =>
+        remaps[s]?.call(pe.position.dx) ?? pe.position.dx;
+
+    double barlineX(int s, PositionedElement pe) {
+      final key = _onsetKey(pe.onset);
+      if (!eventOnsets[s].contains(key)) return remapped(s, pe);
+      return grid.shared.first +
+          (pe.onset - grid.onsets.first) * rate -
+          (leftExtents[key] ?? 0.0) -
+          _kAfterBarline * staffSpace -
+          _barlineRightExtent((pe.element as Barline).type);
+    }
+
     return (s, pe) {
       final element = pe.element;
-      if (element is Barline && eventOnsets[s].contains(_onsetKey(pe.onset))) {
-        return grid.shared.first +
-            (pe.onset - grid.onsets.first) * rate -
-            _kAfterBarline * staffSpace -
-            _barlineRightExtent(element.type);
+      if (element is Barline) return barlineX(s, pe);
+      var x = remapped(s, pe);
+      if (_isEvent(element)) return x;
+      final ink = _centredInk(element);
+      // Ink flush against a barline reads as struck through, so keep one thin
+      // barline's thickness of clear space.
+      final thin =
+          metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
+              staffSpace;
+      PositionedElement? previous;
+      for (final bar in barlines[s]) {
+        if (bar.position.dx > pe.position.dx) {
+          final limit = barlineX(s, bar) - thin / 2 - thin - ink.right;
+          if (x > limit) x = limit;
+          break;
+        }
+        previous = bar;
       }
-      return remaps[s]?.call(pe.position.dx) ?? pe.position.dx;
+      if (previous != null) {
+        final limit = barlineX(s, previous) +
+            _barlineRightExtent((previous.element as Barline).type) +
+            thin +
+            ink.left;
+        if (x < limit) x = limit;
+      }
+      return x;
     };
+  }
+
+  /// How far the ornaments of [element] reach left of its origin. They are
+  /// centred on the notehead (on the origin itself for a rest), so a wide one
+  /// such as a fermata starts before the note it belongs to, which
+  /// [LayoutEngine.elementLeftExtent] does not count. Grace notes and
+  /// arpeggios are placed differently and are not covered here.
+  double _ornamentLeftInk(MusicalElement element) {
+    final List<Ornament> ornaments;
+    DurationType? head;
+    var size = 0.85;
+    if (element is Note) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+    } else if (element is Chord) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      size = 0.9;
+    } else if (element is Rest) {
+      ornaments = element.ornaments;
+    } else {
+      return 0.0;
+    }
+    final headCentre = head == null
+        ? 0.0
+        : metadata.getGlyphInfo(head.glyphName)?.boundingBox?.centerX ?? 0.0;
+    var left = 0.0;
+    for (final ornament in ornaments) {
+      if (ornament.type == OrnamentType.arpeggio ||
+          ornament.type == OrnamentType.grace ||
+          ornament.type == OrnamentType.acciaccatura ||
+          ornament.type == OrnamentType.appoggiaturaUp ||
+          ornament.type == OrnamentType.appoggiaturaDown) {
+        continue;
+      }
+      final name = OrnamentRenderer.ornamentGlyphName(ornament.type);
+      if (name == null) continue;
+      final box = metadata.getGlyphInfo(name)?.boundingBox;
+      if (box == null) continue;
+      // The renderer offsets by the unscaled bbox centre, then paints at
+      // [size].
+      final ink = (box.centerX - box.bBoxSwX * size - headCentre) * staffSpace;
+      if (ink > left) left = ink;
+    }
+    return left;
+  }
+
+  /// How far the ink of [element] reaches either side of its x when it is a
+  /// dynamic glyph, which is drawn centred on it. Zero for anything else.
+  ({double left, double right}) _centredInk(MusicalElement element) {
+    final name = element is Dynamic && !element.isHairpin
+        ? SymbolAndTextRenderer.dynamicGlyphName(element.type)
+        : null;
+    final box =
+        name == null ? null : metadata.getGlyphInfo(name)?.boundingBox;
+    if (box == null) return (left: 0.0, right: 0.0);
+    final half = (metadata.getGlyphAdvanceWidth(name!) ?? box.width) / 2;
+    return (
+      left: (half - box.bBoxSwX) * staffSpace,
+      right: (box.bBoxNeX - half) * staffSpace,
+    );
   }
 
   /// Whether [place] keeps every staff's ink clear, after the margins web's
@@ -1139,10 +1258,11 @@ class GrandStaffPainter extends CustomPainter {
     };
   }
 
-  /// How far right of its x a barline's rightmost line is drawn.
+  /// How far right of its x a barline's ink reaches: the far edge of its
+  /// rightmost line.
   double _barlineRightExtent(BarlineType type) {
     final lines = _barlineLines(type);
-    return lines.isEmpty ? 0.0 : lines.last.dx;
+    return lines.isEmpty ? 0.0 : lines.last.dx + lines.last.width / 2;
   }
 
   /// Draws a single system-spanning barline of the given [type] from [topY] to

@@ -321,7 +321,7 @@ class SymbolAndTextRenderer {
       return;
     }
 
-    final glyphName = _getDynamicGlyph(dynamic.type);
+    final glyphName = dynamicGlyphName(dynamic.type);
     // CORREÇÃO TIPOGRÃIs SMuFL: DinÃ¢micas must be placed 2.5 staff spaces below the Ãºltima line
     // Fix: LACERDA: Add verticalOffset for avoid overlap
     final dynamicY =
@@ -449,7 +449,7 @@ class SymbolAndTextRenderer {
   /// spellings used throughout the README and public API — returned null and
   /// rendered nothing. Word-based dynamics (crescendo, subito, …) have no single
   /// glyph and fall through to [_getDynamicText].
-  String? _getDynamicGlyph(DynamicType type) {
+  static String? dynamicGlyphName(DynamicType type) {
     const dynamicGlyphs = <DynamicType, String>{
       // Full-word spellings
       DynamicType.pianississimo: 'dynamicPPP',
