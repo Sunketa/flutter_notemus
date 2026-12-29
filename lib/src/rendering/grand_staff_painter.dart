@@ -8,6 +8,8 @@
 // for one line, and draws each group's brace/bracket plus continuous system
 // barlines (and cross-staff beams).
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../core/core.dart';
@@ -795,8 +797,9 @@ class GrandStaffPainter extends CustomPainter {
   /// is placed from its musical time: interpolating it between the neighbouring
   /// anchors' engraved x puts it inside the preceding bar when those are whole
   /// bar rests (AB#7110). Its rightmost line stops [_kAfterBarline] short of
-  /// the leftmost ink on any staff at that onset (an accidental or a centred
-  /// rest reaches left of its origin), because one line crosses every staff.
+  /// that time's x, and at least a thin barline's width clear of ink on any
+  /// staff that reaches further left (an accidental or a centred rest), because
+  /// one line crosses every staff.
   ///
   /// Everything else that takes no time (a dynamic, a grace note) stays between
   /// the two barlines it was engraved between, its ink clear of the first.
@@ -836,6 +839,10 @@ class GrandStaffPainter extends CustomPainter {
     ];
     final rate = (grid.shared.last - grid.shared.first) /
         (grid.onsets.last - grid.onsets.first);
+    // Ink flush against a barline reads as struck through, so keep one thin
+    // barline's thickness of clear space.
+    final thin = metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
+        staffSpace;
 
     double remapped(int s, PositionedElement pe) =>
         remaps[s]?.call(pe.position.dx) ?? pe.position.dx;
@@ -843,10 +850,13 @@ class GrandStaffPainter extends CustomPainter {
     double barlineX(int s, PositionedElement pe) {
       final key = _onsetKey(pe.onset);
       if (!eventOnsets[s].contains(key)) return remapped(s, pe);
+      // The margin is measured to the note origin, so ink reaching left of the
+      // origin already sits inside it; adding the two pays for the space twice.
+      final clearance = math.max(
+          _kAfterBarline * staffSpace, (leftExtents[key] ?? 0.0) + thin);
       return grid.shared.first +
           (pe.onset - grid.onsets.first) * rate -
-          (leftExtents[key] ?? 0.0) -
-          _kAfterBarline * staffSpace -
+          clearance -
           _barlineRightExtent((pe.element as Barline).type);
     }
 
@@ -856,11 +866,6 @@ class GrandStaffPainter extends CustomPainter {
       var x = remapped(s, pe);
       if (_isEvent(element)) return x;
       final ink = _centredInk(element);
-      // Ink flush against a barline reads as struck through, so keep one thin
-      // barline's thickness of clear space.
-      final thin =
-          metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
-              staffSpace;
       PositionedElement? previous;
       for (final bar in barlines[s]) {
         if (bar.position.dx > pe.position.dx) {

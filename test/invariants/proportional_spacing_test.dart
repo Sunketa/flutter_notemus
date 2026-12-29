@@ -7,6 +7,8 @@
 // room), so a playhead that follows engraved notes changes speed at every
 // note of a different length.
 
+import 'dart:math' as math;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_notemus/flutter_notemus.dart';
 
@@ -320,8 +322,9 @@ void main() {
       for (final e in p.alignedSystem(0)[1])
         if (e.element is Note) e,
     ];
-    // The line stops 0.6 staff spaces short of the leftmost ink: the other
-    // staff's whole rest, centred on the downbeat.
+    // The other staff's whole rest, centred on the downbeat, reaches past the
+    // 0.6 staff space margin less the clearance, so the line stops one thin
+    // barline's width short of it.
     final thin =
         metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
     final restHalf =
@@ -338,7 +341,8 @@ void main() {
             reason: reason);
         expect(barline.position.dx, lessThan(next.position.dx), reason: reason);
         expect(barline.position.dx + thin / 2,
-            closeTo(next.position.dx - restHalf - 0.6 * ss, 0.01),
+            closeTo(next.position.dx - math.max(0.6 * ss, restHalf + thin),
+                0.01),
             reason: reason);
       }
     }
@@ -684,5 +688,60 @@ void main() {
     // And the system did adopt the time grid.
     expect(allXs(build(true)), isNot(allXs(build(false))));
     expectNoInkCrossed(build(true));
+  });
+
+  // When the Saints (beta pack, level 1), bars 1-4: a quarter closes bar 1 and
+  // the next downbeat has a whole bar rest in the bass, whose left half reaches
+  // back past the downbeat. Keeping the barline the full after-barline margin
+  // from that ink as well leaves the quarter 1.99 of its 2.0 staff spaces.
+  GrandStaffPainter saints() {
+    List<MusicalElement> pickup() => [
+          rest(DurationType.quarter),
+          n('C', 4, DurationType.quarter),
+          n('E', 4, DurationType.quarter),
+          n('F', 4, DurationType.quarter),
+        ];
+    return GrandStaffPainter(
+      staffGroup: StaffGroup(bracket: BracketType.brace, staves: [
+        Staff(measures: [
+          bar(first: true, pickup()),
+          bar([n('G', 4, DurationType.whole)]),
+          bar(pickup()),
+          bar([n('G', 4, DurationType.whole)]),
+        ]),
+        Staff(measures: [
+          for (var i = 0; i < 4; i++)
+            bar(first: i == 0, clef: ClefType.bass, [rest(DurationType.whole)]),
+        ]),
+      ]),
+      staffSpace: ss,
+      metadata: metadata,
+      availableWidth: 100000,
+      theme: const MusicScoreTheme(),
+      proportionalSpacing: true,
+      measuresPerSystem: 4,
+    );
+  }
+
+  test('a system short of room only for the wider barline margin still adopts',
+      () {
+    final p = saints();
+    final notes = [
+      for (final e in p.alignedSystem(0).first)
+        if (e.element is Note) e,
+    ];
+    final rate = (notes.last.position.dx - notes.first.position.dx) /
+        (notes.last.onset - notes.first.onset);
+    for (final note in notes) {
+      expect(
+          note.position.dx,
+          closeTo(
+              notes.first.position.dx +
+                  (note.onset - notes.first.onset) * rate,
+              0.01),
+          reason: 'note at onset ${note.onset}');
+    }
+    expectDrawnBarlineClears(p, 0);
+    expectNoInkCrossed(p);
   });
 }
