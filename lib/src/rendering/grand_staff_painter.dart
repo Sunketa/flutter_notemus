@@ -8,6 +8,8 @@
 // for one line, and draws each group's brace/bracket plus continuous system
 // barlines (and cross-staff beams).
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../core/core.dart';
@@ -15,7 +17,10 @@ import '../layout/onset_grid.dart';
 import '../layout/layout_engine.dart';
 import '../smufl/smufl_metadata_loader.dart';
 import '../theme/music_score_theme.dart';
+import 'grace_note_geometry.dart';
 import 'renderers/bracket_renderer.dart';
+import 'renderers/ornament_renderer.dart';
+import 'renderers/symbol_and_text_renderer.dart';
 import 'staff_coordinate_system.dart';
 import 'staff_position_calculator.dart';
 import 'staff_renderer.dart';
@@ -97,14 +102,14 @@ class GrandStaffPainter extends CustomPainter {
   /// The system keeps its engraved width: its first event and its last anchor
   /// (normally the closing barline) stay where engraving put them, and every
   /// onset in between sits at `x0 + (onset - onset0) * rate`. A barline that
-  /// shares its onset with a note is not an anchor, so it keeps its engraved
-  /// share of the gap before that note.
+  /// shares its onset with a note or rest is not an anchor: its rightmost drawn
+  /// line sits 0.6 staff spaces before that instant.
   ///
   /// A system where one rate would set two note centres on a staff closer
-  /// than 1.4 staff spaces, a barline closer than 2.0 after the note before
-  /// it, or a note closer than 0.6 after a barline (each never stricter than
-  /// the engraved gap) keeps engraved spacing. Accidentals and dots are not
-  /// measured. Off by default.
+  /// than 1.4 staff spaces, the drawn barline closer than 2.0 after the note
+  /// before it on any staff, or a note on any staff closer than 0.6 after the
+  /// drawn barline (each never stricter than the engraved gap) keeps engraved
+  /// spacing. Accidentals and dots are not measured. Off by default.
   final bool proportionalSpacing;
 
   /// Fixed number of measures on every system. Null (the default) or a value
@@ -649,12 +654,7 @@ class GrandStaffPainter extends CustomPainter {
       // the other part instead of the note it belongs to. The main note is the
       // musical instant; the grace rides in front of it and is carried along
       // by the piecewise-linear remap below.
-      final counts = (e is Note && !e.isGraceNote) ||
-          e is Rest ||
-          e is Chord ||
-          e is Tuplet ||
-          e is Barline;
-      if (!counts) continue;
+      if (!_isEvent(e) && e is! Barline) continue;
       // Quantise so floating-point noise never splits one musical instant.
       //
       // The grid is 1/8192 of a whole note. It used to be 1/1024, which is the
@@ -663,7 +663,7 @@ class GrandStaffPainter extends CustomPainter {
       // distinct onsets produced nine keys. 8192 resolves every duration the
       // model can express (down to 1/2048) with a factor of four to spare for
       // nested-tuplet arithmetic.
-      final key = (pe.onset * kOnsetGrid).round() / kOnsetGrid;
+      final key = _onsetKey(pe.onset);
       if (barlinesYieldToNotes) {
         final current = byOnset[key];
         if (e is Barline) {
@@ -687,6 +687,14 @@ class GrandStaffPainter extends CustomPainter {
     final keys = byOnset.keys.toList()..sort();
     return [for (final k in keys) (onset: k, x: byOnset[k]!)];
   }
+
+  /// A note, chord, tuplet or rest: something that sounds (or is silent) for a
+  /// time. Grace notes take none.
+  static bool _isEvent(MusicalElement e) =>
+      (e is Note && !e.isGraceNote) || e is Rest || e is Chord || e is Tuplet;
+
+  static double _onsetKey(double onset) =>
+      (onset * kOnsetGrid).round() / kOnsetGrid;
 
   /// X this staff would use for [onset], interpolating between its own anchors.
   double _xAtOnset(List<({double onset, double x})> anchors, double onset) {
@@ -783,30 +791,321 @@ class GrandStaffPainter extends CustomPainter {
     );
   }
 
-  /// Whether [remap] keeps every staff's ink clear, after the margins web's
+  /// Where each element goes on the proportional [grid], built from each
+  /// staff's [timed] anchors.
+  ///
+  /// A barline that shares its onset with an event on any staff is placed from
+  /// its musical time: interpolating it between the neighbouring anchors'
+  /// engraved x puts it inside the preceding bar when those are whole bar rests
+  /// (AB#7110). Its rightmost line stops [_kAfterBarline] short of
+  /// that time's x, and at least a thin barline's width clear of ink on any
+  /// staff that reaches further left (an accidental or a centred rest), because
+  /// one line crosses every staff. Of several barlines on one onset (the end
+  /// of a bar and a start repeat) the last is placed this way and the others
+  /// keep their engraved distance to it.
+  ///
+  /// A sign or grace note before a downbeat keeps its engraved distance to it
+  /// (see [_signsBeforeDownbeats]). Everything else that takes no time (a
+  /// dynamic) stays between the two barlines it was engraved between, its ink
+  /// clear of the first.
+  double Function(int staff, PositionedElement pe) _timedPlacement(
+    List<_StaffLayout> layouts,
+    List<List<({double onset, double x})>> timed,
+    ({List<double> onsets, List<double> shared}) grid,
+    double Function(int staff, double x) engravedX,
+  ) {
+    final remaps = [
+      for (final anchors in timed)
+        anchors.isEmpty ? null : _remapper(anchors, grid),
+    ];
+    // The union over every staff, as with [leftExtents] below: the line painted
+    // is staff 0's, but it spans them all, so it must clear a downbeat that only
+    // another staff has.
+    final anyEventOnset = {
+      for (final l in layouts)
+        for (final pe in l.elements)
+          if (_isEvent(pe.element)) _onsetKey(pe.onset),
+    };
+    final leftExtents = <double, double>{};
+    final leadsInto = Map<PositionedElement, PositionedElement>.identity();
+    for (final layout in layouts) {
+      leadsInto.addAll(_signsBeforeDownbeats(layout.elements));
+      for (final pe in layout.elements) {
+        final note = leadsInto[pe];
+        if (note != null) {
+          // The sign keeps its engraved distance to the note, so the barline
+          // has to clear that much more.
+          final extent = note.position.dx -
+              pe.position.dx +
+              layout.engine.elementLeftExtent(pe.element);
+          final key = _onsetKey(pe.onset);
+          if (extent > (leftExtents[key] ?? 0.0)) leftExtents[key] = extent;
+        }
+        if (!_isEvent(pe.element)) continue;
+        final extent = [
+          layout.engine.elementLeftExtent(pe.element),
+          _ornamentLeftInk(pe.element, layout.engine),
+          _prefixOrnamentLeftInk(pe.element, layout.engine),
+        ].reduce(math.max);
+        final key = _onsetKey(pe.onset);
+        if (extent > (leftExtents[key] ?? 0.0)) leftExtents[key] = extent;
+      }
+    }
+    final barlines = [
+      for (final l in layouts)
+        [
+          for (final pe in l.elements)
+            if (pe.element is Barline) pe,
+        ],
+    ];
+    final lastBarAt = [
+      for (final bars in barlines)
+        {for (final bar in bars) _onsetKey(bar.onset): bar},
+    ];
+    final rate = (grid.shared.last - grid.shared.first) /
+        (grid.onsets.last - grid.onsets.first);
+    // Ink flush against a barline reads as struck through, so keep one thin
+    // barline's thickness of clear space.
+    final thin = metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
+        staffSpace;
+
+    double remapped(int s, PositionedElement pe) =>
+        remaps[s]?.call(pe.position.dx) ?? pe.position.dx;
+
+    double barlineX(int s, PositionedElement pe) {
+      final key = _onsetKey(pe.onset);
+      if (!anyEventOnset.contains(key)) return remapped(s, pe);
+      final last = lastBarAt[s][key]!;
+      if (!identical(last, pe)) {
+        return barlineX(s, last) -
+            (engravedX(s, last.position.dx) - engravedX(s, pe.position.dx));
+      }
+      // The margin is measured to the note origin, so ink reaching left of the
+      // origin already sits inside it; adding the two pays for the space twice.
+      final clearance = math.max(
+          _kAfterBarline * staffSpace, (leftExtents[key] ?? 0.0) + thin);
+      return grid.shared.first +
+          (pe.onset - grid.onsets.first) * rate -
+          clearance -
+          _barlineRightExtent((pe.element as Barline).type);
+    }
+
+    return (s, pe) {
+      final element = pe.element;
+      if (element is Barline) return barlineX(s, pe);
+      var x = remapped(s, pe);
+      if (_isEvent(element)) return x;
+      final note = leadsInto[pe];
+      if (note != null) {
+        return remapped(s, note) - (note.position.dx - pe.position.dx);
+      }
+      final ink = _centredInk(element);
+      PositionedElement? previous;
+      for (final bar in barlines[s]) {
+        if (bar.position.dx > pe.position.dx) {
+          final limit = barlineX(s, bar) - thin / 2 - thin - ink.right;
+          if (x > limit) x = limit;
+          break;
+        }
+        previous = bar;
+      }
+      if (previous != null) {
+        final limit = barlineX(s, previous) +
+            _barlineRightExtent((previous.element as Barline).type) +
+            thin +
+            ink.left;
+        if (x < limit) x = limit;
+      }
+      return x;
+    };
+  }
+
+  /// The key signatures, time signatures, clefs and grace notes engraved
+  /// between a barline and its downbeat, each mapped to the event it leads
+  /// into. They take no time, so the time grid gives them no room of their own.
+  Map<PositionedElement, PositionedElement> _signsBeforeDownbeats(
+    List<PositionedElement> elements,
+  ) {
+    final leads = Map<PositionedElement, PositionedElement>.identity();
+    final pending = <PositionedElement>[];
+    var afterBarline = false;
+    for (final pe in elements) {
+      final e = pe.element;
+      if (e is Barline) {
+        afterBarline = true;
+        pending.clear();
+      } else if (_isEvent(e)) {
+        for (final sign in pending) {
+          if (_onsetKey(sign.onset) == _onsetKey(pe.onset)) leads[sign] = pe;
+        }
+        pending.clear();
+        afterBarline = false;
+      } else if (afterBarline &&
+          (_isSign(e) || (e is Note && e.isGraceNote))) {
+        pending.add(pe);
+      }
+    }
+    return leads;
+  }
+
+  /// How far the ornaments centred over [element] reach left of its origin.
+  /// They are centred on the notehead, or the middle of a chord's noteheads (on
+  /// the origin itself for a rest), so a wide one such as a fermata starts
+  /// before the note it belongs to, which [LayoutEngine.elementLeftExtent] does
+  /// not count. Grace notes and arpeggios are written before the note instead:
+  /// see [_prefixOrnamentLeftInk].
+  double _ornamentLeftInk(MusicalElement element, LayoutEngine engine) {
+    final List<Ornament> ornaments;
+    DurationType? head;
+    var size = OrnamentRenderer.noteOrnamentScale;
+    var clusterMid = 0.0;
+    if (element is Note) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+    } else if (element is Chord) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      size = OrnamentRenderer.chordOrnamentScale;
+      clusterMid = engine.chordClusterOffsets(element).mid;
+    } else if (element is Rest) {
+      ornaments = element.ornaments;
+    } else {
+      return 0.0;
+    }
+    final headCentre = head == null ? 0.0 : _headCentre(head);
+    var left = 0.0;
+    for (final ornament in ornaments) {
+      if (ornament.type == OrnamentType.arpeggio ||
+          ornament.type == OrnamentType.grace ||
+          ornament.type == OrnamentType.acciaccatura ||
+          ornament.type == OrnamentType.appoggiaturaUp ||
+          ornament.type == OrnamentType.appoggiaturaDown) {
+        continue;
+      }
+      final name = OrnamentRenderer.ornamentGlyphName(ornament.type);
+      if (name == null) continue;
+      final box = metadata.getGlyphInfo(name)?.boundingBox;
+      if (box == null) continue;
+      // The renderer offsets by the unscaled bbox centre, then paints at
+      // [size].
+      final ink =
+          (box.centerX - box.bBoxSwX * size - headCentre) * staffSpace -
+              clusterMid;
+      if (ink > left) left = ink;
+    }
+    return left;
+  }
+
+  /// The centre of [head]'s notehead right of its origin, in staff spaces.
+  double _headCentre(DurationType head) =>
+      metadata.getGlyphInfo(head.glyphName)?.boundingBox?.centerX ?? 0.0;
+
+  /// How far the grace note or arpeggio written before [element] reaches left
+  /// of its origin, or 0.0 when it has neither.
+  double _prefixOrnamentLeftInk(MusicalElement element, LayoutEngine engine) {
+    final List<Ornament> ornaments;
+    final DurationType head;
+    final bool hasAccidental;
+    // Where the renderer anchors each, from the element's origin.
+    final double graceAnchor;
+    final double arpeggioAnchor;
+    if (element is Note) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      // The renderer's test for the wider lead, which is not the layout's test
+      // for drawing an accidental.
+      hasAccidental = element.pitch.accidentalType != null;
+      graceAnchor = arpeggioAnchor = _headCentre(head) * staffSpace;
+    } else if (element is Chord) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      hasAccidental =
+          element.notes.any((n) => n.pitch.accidentalType != null);
+      final cluster = engine.chordClusterOffsets(element);
+      graceAnchor = _headCentre(head) * staffSpace + cluster.mid;
+      arpeggioAnchor = cluster.min;
+    } else {
+      return 0.0;
+    }
+    var left = 0.0;
+    final graceName = resolveGraceGlyphNameFromOrnaments(ornaments);
+    final grace = graceName == null
+        ? null
+        : metadata.getGlyphInfo(graceName)?.boundingBox;
+    if (grace != null) {
+      // The renderer centres the glyph using the full staff space, while its
+      // ink is painted at [graceGlyphScale], hence the two scales.
+      left = math.max(
+          left,
+          graceLead(hasAccidental: hasAccidental, staffSpace: staffSpace) +
+              (grace.centerX - grace.bBoxSwX * graceGlyphScale) * staffSpace -
+              graceAnchor);
+    }
+    if (ornaments.any((o) => o.type == OrnamentType.arpeggio)) {
+      left = math.max(
+          left,
+          OrnamentRenderer.arpeggioLeftReach(metadata) * staffSpace -
+              arpeggioAnchor);
+    }
+    return left;
+  }
+
+  /// How far the ink of [element] reaches either side of its x when it is a
+  /// dynamic glyph, which is drawn centred on it. Zero for anything else.
+  ({double left, double right}) _centredInk(MusicalElement element) {
+    final name = element is Dynamic && !element.isHairpin
+        ? SymbolAndTextRenderer.dynamicGlyphName(element.type)
+        : null;
+    final box =
+        name == null ? null : metadata.getGlyphInfo(name)?.boundingBox;
+    if (box == null) return (left: 0.0, right: 0.0);
+    final half = (metadata.getGlyphAdvanceWidth(name!) ?? box.width) / 2;
+    return (
+      left: (half - box.bBoxSwX) * staffSpace,
+      right: (box.bBoxNeX - half) * staffSpace,
+    );
+  }
+
+  /// Whether [place] keeps every staff's ink clear, after the margins web's
   /// time ruler uses (AB#5394): note centres on one staff at least
-  /// [_kMinNoteGap] apart, a barline at least [_kBeforeBarline] after the note
-  /// before it and at least [_kAfterBarline] before the note after it. A gap
-  /// engraving itself made smaller is held only to its engraved width, so
-  /// this check is never stricter than engraving.
+  /// [_kMinNoteGap] apart, and on every staff at least [_kBeforeBarline]
+  /// between a note and the barline after it and [_kAfterBarline] between a
+  /// barline and the note after it.
+  ///
+  /// The barlines measured are the ones painted: the first staff's (see
+  /// [_paintedBarlines]), which span every staff. A staff's own barlines are
+  /// never ink. The gap before a barline ends at its first line, and the gap
+  /// after it starts at its rightmost line.
+  ///
+  /// A clef, key or time signature written inside a bar must also stay clear of
+  /// what is on either side of it (see [_signsClear]).
+  ///
+  /// A gap engraving itself made smaller is held only to its engraved width, so
+  /// this check is never stricter than engraving. A barline gap can span two
+  /// staves, whose own X are not comparable, so its engraved width is read from
+  /// [engravedX]: the engraved shared grid.
   bool _clears(
     List<_StaffLayout> layouts,
-    double Function(int staff, double x) remap,
+    double Function(int staff, PositionedElement pe) place,
+    double Function(int staff, double x) engravedX,
   ) {
+    final drawnBarlines = [
+      for (final pe in _paintedBarlines(layouts)) (staff: 0, pe: pe),
+    ];
     for (var s = 0; s < layouts.length; s++) {
       final items = [
+        ...drawnBarlines,
         for (final pe in layouts[s].elements)
-          if ((pe.element is Note && !(pe.element as Note).isGraceNote) ||
-              pe.element is Rest ||
-              pe.element is Chord ||
-              pe.element is Tuplet ||
-              pe.element is Barline)
-            pe,
-      ]..sort((x, y) => x.position.dx.compareTo(y.position.dx));
+          if (_isEvent(pe.element)) (staff: s, pe: pe),
+      ]..sort((x, y) => engravedX(x.staff, x.pe.position.dx)
+          .compareTo(engravedX(y.staff, y.pe.position.dx)));
       for (var i = 1; i < items.length; i++) {
         final prev = items[i - 1], cur = items[i];
-        final prevBar = prev.element is Barline, curBar = cur.element is Barline;
-        if (!prevBar && !curBar && (cur.onset - prev.onset).abs() < 1e-9) {
+        final prevBar = prev.pe.element is Barline;
+        final curBar = cur.pe.element is Barline;
+        if (!prevBar &&
+            !curBar &&
+            (cur.pe.onset - prev.pe.onset).abs() < 1e-9) {
           continue; // simultaneous voices share an x by design
         }
         final need = curBar
@@ -814,14 +1113,70 @@ class GrandStaffPainter extends CustomPainter {
             : prevBar
                 ? _kAfterBarline
                 : _kMinNoteGap;
-        final engraved = cur.position.dx - prev.position.dx;
-        final gap = remap(s, cur.position.dx) - remap(s, prev.position.dx);
+        final extent = prevBar
+            ? _barlineRightExtent((prev.pe.element as Barline).type)
+            : 0.0;
+        final engraved = (prevBar || curBar
+                ? engravedX(cur.staff, cur.pe.position.dx) -
+                    engravedX(prev.staff, prev.pe.position.dx)
+                : cur.pe.position.dx - prev.pe.position.dx) -
+            extent;
+        final gap = place(cur.staff, cur.pe) - place(prev.staff, prev.pe) - extent;
         final floor = need * staffSpace;
         if (gap + 1e-6 < (engraved < floor ? engraved : floor)) return false;
       }
     }
+    return _signsClear(layouts, place, engravedX);
+  }
+
+  /// Whether every clef, key and time signature written after a note keeps
+  /// [_kMinNoteGap] after it, and its own width before the note or barline
+  /// that follows. They take no time, so the time grid gives them no room. A
+  /// sign before a downbeat is left out: it keeps its engraved distance to the
+  /// note (see [_signsBeforeDownbeats]). As in [_clears], no gap is held to
+  /// more than its engraved width.
+  bool _signsClear(
+    List<_StaffLayout> layouts,
+    double Function(int staff, PositionedElement pe) place,
+    double Function(int staff, double x) engravedX,
+  ) {
+    for (var s = 0; s < layouts.length; s++) {
+      final engine = layouts[s].engine;
+      final leadsInto = _signsBeforeDownbeats(layouts[s].elements);
+      final items = [
+        for (final pe in _paintedBarlines(layouts)) (staff: 0, pe: pe),
+        for (final pe in layouts[s].elements)
+          if (_isEvent(pe.element) ||
+              (_isSign(pe.element) && !leadsInto.containsKey(pe)))
+            (staff: s, pe: pe),
+      ]..sort((x, y) => engravedX(x.staff, x.pe.position.dx)
+          .compareTo(engravedX(y.staff, y.pe.position.dx)));
+      bool keeps(int i, int j, double need) {
+        final a = items[i], b = items[j];
+        final engraved = engravedX(b.staff, b.pe.position.dx) -
+            engravedX(a.staff, a.pe.position.dx);
+        final gap = place(b.staff, b.pe) - place(a.staff, a.pe);
+        return gap + 1e-6 >= math.min(engraved, need);
+      }
+
+      var afterNote = false;
+      for (var i = 0; i < items.length; i++) {
+        final element = items[i].pe.element;
+        if (_isEvent(element)) afterNote = true;
+        if (!afterNote || !_isSign(element)) continue;
+        if (!keeps(i - 1, i, _kMinNoteGap * staffSpace)) return false;
+        if (i + 1 == items.length) continue;
+        final next = items[i + 1].pe.element;
+        final reach = engine.elementRightExtent(element) +
+            (_isEvent(next) ? engine.elementLeftExtent(next) : 0.0);
+        if (!keeps(i, i + 1, reach)) return false;
+      }
+    }
     return true;
   }
+
+  static bool _isSign(MusicalElement e) =>
+      e is Clef || e is KeySignature || e is TimeSignature;
 
   /// Minimum spacing for [_clears], in staff spaces. Web's `MIN_NOTE_GAP`
   /// (0.354 staff heights), its last-note margin (half a staff height: a
@@ -882,10 +1237,13 @@ class GrandStaffPainter extends CustomPainter {
     final grid = _engravedGrid(perStaff);
     if (grid == null) return;
 
-    var remaps = [
+    final remaps = [
       for (final anchors in perStaff)
         anchors.isEmpty ? null : _remapper(anchors, grid),
     ];
+    double engravedX(int s, double x) => remaps[s]?.call(x) ?? x;
+    double Function(int staff, PositionedElement pe) place =
+        (s, pe) => engravedX(s, pe.position.dx);
 
     if (proportionalSpacing) {
       final timed = [
@@ -896,23 +1254,18 @@ class GrandStaffPainter extends CustomPainter {
       final proportional =
           engraved == null ? null : _proportionalGrid(engraved);
       if (proportional != null) {
-        final timedRemaps = [
-          for (final anchors in timed)
-            anchors.isEmpty ? null : _remapper(anchors, proportional),
-        ];
-        if (_clears(layouts, (s, x) => timedRemaps[s]?.call(x) ?? x)) {
-          remaps = timedRemaps;
-        }
+        final timedPlace =
+            _timedPlacement(layouts, timed, proportional, engravedX);
+        if (_clears(layouts, timedPlace, engravedX)) place = timedPlace;
       }
     }
 
     for (var s = 0; s < layouts.length; s++) {
-      final remap = remaps[s];
-      if (remap == null) continue;
+      if (remaps[s] == null) continue;
 
       final remapped = <PositionedElement>[];
       for (final pe in layouts[s].elements) {
-        final nx = remap(pe.position.dx);
+        final nx = place(s, pe);
         remapped.add(pe.movedTo(Offset(nx, pe.position.dy)));
         // Keep the engine's note-X map (used by beams) in sync.
         if (pe.element is Note) {
@@ -1048,14 +1401,45 @@ class GrandStaffPainter extends CustomPainter {
   List<({double x, BarlineType type})> _systemBarlines(
     List<_StaffLayout> layouts,
   ) {
-    if (layouts.isEmpty) return const [];
-    final out = <({double x, BarlineType type})>[];
-    for (final pe in layouts.first.elements) {
-      if (pe.element is Barline) {
-        out.add((x: pe.position.dx, type: (pe.element as Barline).type));
-      }
-    }
-    return out;
+    return [
+      for (final pe in _paintedBarlines(layouts))
+        (x: pe.position.dx, type: (pe.element as Barline).type),
+    ];
+  }
+
+  /// The barline elements that are painted: the first staff's.
+  Iterable<PositionedElement> _paintedBarlines(List<_StaffLayout> layouts) =>
+      layouts.isEmpty
+          ? const []
+          : layouts.first.elements.where((pe) => pe.element is Barline);
+
+  /// The vertical lines of a barline of [type]: each one's offset from the
+  /// barline's x, and its thickness.
+  List<({double dx, double width})> _barlineLines(BarlineType type) {
+    final thin = metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
+        staffSpace;
+    final thick = metadata.getEngravingDefault('thickBarlineThickness', 0.5) *
+        staffSpace;
+    return switch (type) {
+      BarlineType.final_ || BarlineType.lightHeavy => [
+          (dx: 0, width: thin),
+          (dx: thin * 0.5 + staffSpace * 0.45 + thick * 0.5, width: thick),
+        ],
+      BarlineType.heavy => [(dx: 0, width: thick)],
+      BarlineType.double || BarlineType.lightLight => [
+          (dx: 0, width: thin),
+          (dx: staffSpace * 0.45, width: thin),
+        ],
+      BarlineType.none => const [],
+      _ => [(dx: 0, width: thin)],
+    };
+  }
+
+  /// How far right of its x a barline's ink reaches: the far edge of its
+  /// rightmost line.
+  double _barlineRightExtent(BarlineType type) {
+    final lines = _barlineLines(type);
+    return lines.isEmpty ? 0.0 : lines.last.dx + lines.last.width / 2;
   }
 
   /// Draws a single system-spanning barline of the given [type] from [topY] to
@@ -1068,36 +1452,15 @@ class GrandStaffPainter extends CustomPainter {
     double topY,
     double bottomY,
   ) {
-    final thin = metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
-        staffSpace;
-    final thick = metadata.getEngravingDefault('thickBarlineThickness', 0.5) *
-        staffSpace;
-    final color = theme.barlineColor;
-    Paint p(double w) => Paint()
-      ..color = color
-      ..strokeWidth = w
-      ..strokeCap = StrokeCap.butt;
-    void line(double cx, double w) =>
-        canvas.drawLine(Offset(cx, topY), Offset(cx, bottomY), p(w));
-
-    switch (type) {
-      case BarlineType.final_:
-      case BarlineType.lightHeavy:
-        line(x, thin);
-        line(x + thin * 0.5 + staffSpace * 0.45 + thick * 0.5, thick);
-        break;
-      case BarlineType.heavy:
-        line(x, thick);
-        break;
-      case BarlineType.double:
-      case BarlineType.lightLight:
-        line(x, thin);
-        line(x + staffSpace * 0.45, thin);
-        break;
-      case BarlineType.none:
-        break;
-      default:
-        line(x, thin);
+    for (final line in _barlineLines(type)) {
+      canvas.drawLine(
+        Offset(x + line.dx, topY),
+        Offset(x + line.dx, bottomY),
+        Paint()
+          ..color = theme.barlineColor
+          ..strokeWidth = line.width
+          ..strokeCap = StrokeCap.butt,
+      );
     }
   }
 

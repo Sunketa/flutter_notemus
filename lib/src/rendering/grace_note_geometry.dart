@@ -31,7 +31,10 @@ bool hasGraceOrnament(Note note) => resolveGraceGlyphName(note) != null;
 bool hasGraceOrnamentInOrnaments(Iterable<Ornament> ornaments) =>
     resolveGraceGlyphNameFromOrnaments(ornaments) != null;
 
-double graceGlyphSize(double glyphSize) => glyphSize * 0.6;
+/// Size, as a fraction of the glyph size, of a grace note.
+const double graceGlyphScale = 0.6;
+
+double graceGlyphSize(double glyphSize) => glyphSize * graceGlyphScale;
 
 double graceLead({required bool hasAccidental, required double staffSpace}) {
   return staffSpace * (hasAccidental ? 2.8 : 1.5);

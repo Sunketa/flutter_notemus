@@ -3,6 +3,8 @@
 // Suporte a Hierarchical BoundingBox added
 // Refactoring pass: Using tipos of the core/
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_notemus/core/core.dart';
 import 'package:flutter_notemus/src/beaming/beam_analyzer.dart';
@@ -2518,6 +2520,21 @@ class LayoutEngine {
   /// Exposed so hit-testing and collision code can build a box that matches
   /// what is drawn instead of assuming the whole width lies to the right.
   double elementLeftExtent(MusicalElement element) => _leftExtent(element);
+
+  /// The width the layout reserves for [element] from its origin rightwards.
+  double elementRightExtent(MusicalElement element) =>
+      _getElementWidthSimple(element);
+
+  /// The leftmost and middle horizontal displacement of [chord]'s noteheads
+  /// from its main column, in pixels; both zero without a cluster of seconds.
+  /// `ChordRenderer` anchors arpeggios on the first and grace notes and other
+  /// ornaments on the second.
+  ({double min, double mid}) chordClusterOffsets(Chord chord) {
+    final offsets = _chordGeometryOf(chord).clusterOffsets;
+    if (offsets.isEmpty) return (min: 0.0, mid: 0.0);
+    final min = offsets.reduce(math.min);
+    return (min: min, mid: (min + offsets.reduce(math.max)) / 2);
+  }
 
   double elementWidth(MusicalElement element) =>
       _getElementWidthSimple(element);
