@@ -2521,6 +2521,10 @@ class LayoutEngine {
   /// what is drawn instead of assuming the whole width lies to the right.
   double elementLeftExtent(MusicalElement element) => _leftExtent(element);
 
+  /// The width the layout reserves for [element] from its origin rightwards.
+  double elementRightExtent(MusicalElement element) =>
+      _getElementWidthSimple(element);
+
   /// The leftmost and middle horizontal displacement of [chord]'s noteheads
   /// from its main column, in pixels; both zero without a cluster of seconds.
   /// `ChordRenderer` anchors arpeggios on the first and grace notes and other

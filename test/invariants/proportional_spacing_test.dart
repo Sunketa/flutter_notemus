@@ -1005,6 +1005,103 @@ void main() {
     }
   }
 
+  /// Barlines that close one bar and open the next on the same onset.
+  const pairs = [
+    (BarlineType.repeatBackward, BarlineType.repeatForward),
+    (BarlineType.double, BarlineType.repeatForward),
+    (BarlineType.repeatBackward, BarlineType.single),
+    (BarlineType.double, BarlineType.single),
+  ];
+
+  for (final (end, start) in pairs) {
+    test('back-to-back barlines ${end.name} + ${start.name} keep the time grid',
+        () {
+      GrandStaffPainter build(bool proportional) {
+        List<Measure> part(ClefType clef, int octave) => [
+              bar(first: true, clef: clef, [
+                n('C', octave, DurationType.whole),
+                Barline(type: end),
+              ]),
+              bar([Barline(type: start), ...quarters('C', octave)]),
+            ];
+        return paint(part(ClefType.treble, 5), part(ClefType.bass, 3),
+            proportional: proportional, width: 4000);
+      }
+
+      ({List<double> bars, List<double> notes}) xs(GrandStaffPainter p) => (
+            bars: [
+              for (final e in p.alignedSystem(0).first)
+                if (e.element is Barline) e.position.dx,
+            ],
+            notes: [
+              for (final e in p.alignedSystem(0).first)
+                if (e.element is Note) e.position.dx,
+            ],
+          );
+
+      final on = xs(build(true)), off = xs(build(false));
+      // The system did adopt the time grid: a whole note's room is four
+      // quarters' room.
+      expect(on.notes[1] - on.notes[0],
+          closeTo(4 * (on.notes[2] - on.notes[1]), 0.01));
+      // The two lines keep their engraved distance.
+      expect(on.bars[1] - on.bars[0], closeTo(off.bars[1] - off.bars[0], 0.01));
+    });
+  }
+
+  /// A sign inside a bar, after the second quarter or before the barline.
+  Map<String, MusicalElement Function()> midBarSigns() => {
+        'clef': () => Clef(clefType: ClefType.bass),
+        'key signature': () => KeySignature(3),
+        'time signature': () => TimeSignature(numerator: 2, denominator: 2),
+      };
+
+  for (final MapEntry(key: name, value: make) in midBarSigns().entries) {
+    for (final (place, at) in [('mid-bar', 2), ('closing the bar', 4)]) {
+      test('a $name $place never touches its neighbours, at any width', () {
+        for (var width = 700.0; width <= 2000; width += 100) {
+          GrandStaffPainter build(bool proportional) {
+            final notes = <MusicalElement>[...quarters('C', 5)]
+              ..insert(at, make());
+            return paint(
+              [
+                bar(first: true, [n('C', 5, DurationType.whole)]),
+                bar(notes),
+                bar(quarters('C', 5)),
+              ],
+              [
+                bar(first: true, clef: ClefType.bass, [
+                  n('C', 3, DurationType.whole),
+                ]),
+                bar(quarters('C', 3)),
+                bar(quarters('C', 3)),
+              ],
+              proportional: proportional,
+              width: width,
+            );
+          }
+
+          // Gaps from the sign to the note before it and to what follows.
+          (double, double) gaps(GrandStaffPainter p) {
+            final staff = p.alignedSystem(0).first;
+            final sign = staff.lastIndexWhere((e) =>
+                e.element.runtimeType == make().runtimeType);
+            return (
+              staff[sign].position.dx - staff[sign - 1].position.dx,
+              staff[sign + 1].position.dx - staff[sign].position.dx,
+            );
+          }
+
+          final on = gaps(build(true)), off = gaps(build(false));
+          expect(on.$1, greaterThanOrEqualTo(math.min(off.$1, 1.4 * ss) - 1e-6),
+              reason: 'note to sign at width $width');
+          expect(on.$2, greaterThanOrEqualTo(math.min(off.$2, 2.0 * ss) - 1e-6),
+              reason: 'sign to next at width $width');
+        }
+      });
+    }
+  }
+
   // The reaches the painter reserves for arpeggios are a fit to Bravura's
   // metrics, so this reads the raster: a font that breaks the fit fails here.
   test('the painted barline clears the rasterised ornament ink', () async {

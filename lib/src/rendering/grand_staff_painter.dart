@@ -800,7 +800,9 @@ class GrandStaffPainter extends CustomPainter {
   /// (AB#7110). Its rightmost line stops [_kAfterBarline] short of
   /// that time's x, and at least a thin barline's width clear of ink on any
   /// staff that reaches further left (an accidental or a centred rest), because
-  /// one line crosses every staff.
+  /// one line crosses every staff. Of several barlines on one onset (the end
+  /// of a bar and a start repeat) the last is placed this way and the others
+  /// keep their engraved distance to it.
   ///
   /// A sign or grace note before a downbeat keeps its engraved distance to it
   /// (see [_signsBeforeDownbeats]). Everything else that takes no time (a
@@ -810,6 +812,7 @@ class GrandStaffPainter extends CustomPainter {
     List<_StaffLayout> layouts,
     List<List<({double onset, double x})>> timed,
     ({List<double> onsets, List<double> shared}) grid,
+    double Function(int staff, double x) engravedX,
   ) {
     final remaps = [
       for (final anchors in timed)
@@ -855,6 +858,10 @@ class GrandStaffPainter extends CustomPainter {
             if (pe.element is Barline) pe,
         ],
     ];
+    final lastBarAt = [
+      for (final bars in barlines)
+        {for (final bar in bars) _onsetKey(bar.onset): bar},
+    ];
     final rate = (grid.shared.last - grid.shared.first) /
         (grid.onsets.last - grid.onsets.first);
     // Ink flush against a barline reads as struck through, so keep one thin
@@ -868,6 +875,11 @@ class GrandStaffPainter extends CustomPainter {
     double barlineX(int s, PositionedElement pe) {
       final key = _onsetKey(pe.onset);
       if (!anyEventOnset.contains(key)) return remapped(s, pe);
+      final last = lastBarAt[s][key]!;
+      if (!identical(last, pe)) {
+        return barlineX(s, last) -
+            (engravedX(s, last.position.dx) - engravedX(s, pe.position.dx));
+      }
       // The margin is measured to the note origin, so ink reaching left of the
       // origin already sits inside it; adding the two pays for the space twice.
       final clearance = math.max(
@@ -929,10 +941,7 @@ class GrandStaffPainter extends CustomPainter {
         pending.clear();
         afterBarline = false;
       } else if (afterBarline &&
-          (e is KeySignature ||
-              e is TimeSignature ||
-              e is Clef ||
-              (e is Note && e.isGraceNote))) {
+          (_isSign(e) || (e is Note && e.isGraceNote))) {
         pending.add(pe);
       }
     }
@@ -1068,6 +1077,9 @@ class GrandStaffPainter extends CustomPainter {
   /// never ink. The gap before a barline ends at its first line, and the gap
   /// after it starts at its rightmost line.
   ///
+  /// A clef, key or time signature written inside a bar must also stay clear of
+  /// what is on either side of it (see [_signsClear]).
+  ///
   /// A gap engraving itself made smaller is held only to its engraved width, so
   /// this check is never stricter than engraving. A barline gap can span two
   /// staves, whose own X are not comparable, so its engraved width is read from
@@ -1114,8 +1126,57 @@ class GrandStaffPainter extends CustomPainter {
         if (gap + 1e-6 < (engraved < floor ? engraved : floor)) return false;
       }
     }
+    return _signsClear(layouts, place, engravedX);
+  }
+
+  /// Whether every clef, key and time signature written after a note keeps
+  /// [_kMinNoteGap] after it, and its own width before the note or barline
+  /// that follows. They take no time, so the time grid gives them no room. A
+  /// sign before a downbeat is left out: it keeps its engraved distance to the
+  /// note (see [_signsBeforeDownbeats]). As in [_clears], no gap is held to
+  /// more than its engraved width.
+  bool _signsClear(
+    List<_StaffLayout> layouts,
+    double Function(int staff, PositionedElement pe) place,
+    double Function(int staff, double x) engravedX,
+  ) {
+    for (var s = 0; s < layouts.length; s++) {
+      final engine = layouts[s].engine;
+      final leadsInto = _signsBeforeDownbeats(layouts[s].elements);
+      final items = [
+        for (final pe in _paintedBarlines(layouts)) (staff: 0, pe: pe),
+        for (final pe in layouts[s].elements)
+          if (_isEvent(pe.element) ||
+              (_isSign(pe.element) && !leadsInto.containsKey(pe)))
+            (staff: s, pe: pe),
+      ]..sort((x, y) => engravedX(x.staff, x.pe.position.dx)
+          .compareTo(engravedX(y.staff, y.pe.position.dx)));
+      bool keeps(int i, int j, double need) {
+        final a = items[i], b = items[j];
+        final engraved = engravedX(b.staff, b.pe.position.dx) -
+            engravedX(a.staff, a.pe.position.dx);
+        final gap = place(b.staff, b.pe) - place(a.staff, a.pe);
+        return gap + 1e-6 >= math.min(engraved, need);
+      }
+
+      var afterNote = false;
+      for (var i = 0; i < items.length; i++) {
+        final element = items[i].pe.element;
+        if (_isEvent(element)) afterNote = true;
+        if (!afterNote || !_isSign(element)) continue;
+        if (!keeps(i - 1, i, _kMinNoteGap * staffSpace)) return false;
+        if (i + 1 == items.length) continue;
+        final next = items[i + 1].pe.element;
+        final reach = engine.elementRightExtent(element) +
+            (_isEvent(next) ? engine.elementLeftExtent(next) : 0.0);
+        if (!keeps(i, i + 1, reach)) return false;
+      }
+    }
     return true;
   }
+
+  static bool _isSign(MusicalElement e) =>
+      e is Clef || e is KeySignature || e is TimeSignature;
 
   /// Minimum spacing for [_clears], in staff spaces. Web's `MIN_NOTE_GAP`
   /// (0.354 staff heights), its last-note margin (half a staff height: a
@@ -1193,7 +1254,8 @@ class GrandStaffPainter extends CustomPainter {
       final proportional =
           engraved == null ? null : _proportionalGrid(engraved);
       if (proportional != null) {
-        final timedPlace = _timedPlacement(layouts, timed, proportional);
+        final timedPlace =
+            _timedPlacement(layouts, timed, proportional, engravedX);
         if (_clears(layouts, timedPlace, engravedX)) place = timedPlace;
       }
     }
