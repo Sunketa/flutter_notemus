@@ -895,14 +895,14 @@ class GrandStaffPainter extends CustomPainter {
   double _ornamentLeftInk(MusicalElement element) {
     final List<Ornament> ornaments;
     DurationType? head;
-    var size = 0.85;
+    var size = OrnamentRenderer.noteOrnamentScale;
     if (element is Note) {
       ornaments = element.ornaments;
       head = element.duration.type;
     } else if (element is Chord) {
       ornaments = element.ornaments;
       head = element.duration.type;
-      size = 0.9;
+      size = OrnamentRenderer.chordOrnamentScale;
     } else if (element is Rest) {
       ornaments = element.ornaments;
     } else {

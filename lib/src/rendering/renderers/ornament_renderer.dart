@@ -10,6 +10,12 @@ import 'base_glyph_renderer.dart';
 import '../staff_position_calculator.dart';
 
 class OrnamentRenderer extends BaseGlyphRenderer {
+  /// Size, as a fraction of the glyph size, of an ornament over a single note.
+  static const double noteOrnamentScale = 0.85;
+
+  /// Size, as a fraction of the glyph size, of an ornament over a chord.
+  static const double chordOrnamentScale = 0.9;
+
   final MusicScoreTheme theme;
   final double staffLineThickness;
 
@@ -49,7 +55,9 @@ class OrnamentRenderer extends BaseGlyphRenderer {
       if (glyphName == null) continue;
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
-      final ornamentSize = isGraceNote ? glyphSize * 0.6 : glyphSize * 0.85;
+      final ornamentSize = isGraceNote
+          ? glyphSize * 0.6
+          : glyphSize * noteOrnamentScale;
       final noteStemUp = _resolveStemUp(note, staffPosition, voiceNumber);
 
       if (isGraceNote) {
@@ -149,7 +157,9 @@ class OrnamentRenderer extends BaseGlyphRenderer {
       if (glyphName == null) continue;
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
-      final ornamentSize = isGraceNote ? glyphSize * 0.6 : glyphSize * 0.9;
+      final ornamentSize = isGraceNote
+          ? glyphSize * 0.6
+          : glyphSize * chordOrnamentScale;
 
       if (isGraceNote) {
         final graceGlyphName =
