@@ -690,6 +690,34 @@ void main() {
     expectNoInkCrossed(build(true));
   });
 
+  test('the painted barline clears a downbeat only the bass staff has', () {
+    // The treble ends a bar before the bass, so only the bass has an event on
+    // the second downbeat, while the line painted there is the treble's. Given
+    // no clearance the line lands on the downbeat itself, and the whole system
+    // loses the time grid.
+    GrandStaffPainter build(bool proportional) => paint(
+          [treble().first],
+          [
+            bar(first: true, clef: ClefType.bass, [
+              n('C', 3, DurationType.half),
+              n('D', 3, DurationType.eighth),
+              n('E', 3, DurationType.eighth),
+              n('F', 3, DurationType.quarter),
+            ]),
+            bar([
+              sharp('F', 3, DurationType.quarter),
+              ...quarters('D', 3).take(3),
+            ]),
+          ],
+          proportional: proportional,
+          width: 4000,
+        );
+    final p = build(true);
+    // And the system did adopt the time grid.
+    expect(allXs(p), isNot(allXs(build(false))));
+    expectNoInkCrossed(p);
+  });
+
   // When the Saints (beta pack, level 1), bars 1-4: a quarter closes bar 1 and
   // the next downbeat has a whole bar rest in the bass, whose left half reaches
   // back past the downbeat. Keeping the barline the full after-barline margin

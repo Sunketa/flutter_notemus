@@ -793,10 +793,10 @@ class GrandStaffPainter extends CustomPainter {
   /// Where each element goes on the proportional [grid], built from each
   /// staff's [timed] anchors.
   ///
-  /// A barline that is not an anchor (an event on its staff shares its onset)
-  /// is placed from its musical time: interpolating it between the neighbouring
-  /// anchors' engraved x puts it inside the preceding bar when those are whole
-  /// bar rests (AB#7110). Its rightmost line stops [_kAfterBarline] short of
+  /// A barline that shares its onset with an event on any staff is placed from
+  /// its musical time: interpolating it between the neighbouring anchors'
+  /// engraved x puts it inside the preceding bar when those are whole bar rests
+  /// (AB#7110). Its rightmost line stops [_kAfterBarline] short of
   /// that time's x, and at least a thin barline's width clear of ink on any
   /// staff that reaches further left (an accidental or a centred rest), because
   /// one line crosses every staff.
@@ -812,13 +812,14 @@ class GrandStaffPainter extends CustomPainter {
       for (final anchors in timed)
         anchors.isEmpty ? null : _remapper(anchors, grid),
     ];
-    final eventOnsets = [
+    // The union over every staff, as with [leftExtents] below: the line painted
+    // is staff 0's, but it spans them all, so it must clear a downbeat that only
+    // another staff has.
+    final anyEventOnset = {
       for (final l in layouts)
-        {
-          for (final pe in l.elements)
-            if (_isEvent(pe.element)) _onsetKey(pe.onset),
-        },
-    ];
+        for (final pe in l.elements)
+          if (_isEvent(pe.element)) _onsetKey(pe.onset),
+    };
     final leftExtents = <double, double>{};
     for (final layout in layouts) {
       for (final pe in layout.elements) {
@@ -849,7 +850,7 @@ class GrandStaffPainter extends CustomPainter {
 
     double barlineX(int s, PositionedElement pe) {
       final key = _onsetKey(pe.onset);
-      if (!eventOnsets[s].contains(key)) return remapped(s, pe);
+      if (!anyEventOnset.contains(key)) return remapped(s, pe);
       // The margin is measured to the note origin, so ink reaching left of the
       // origin already sits inside it; adding the two pays for the space twice.
       final clearance = math.max(
