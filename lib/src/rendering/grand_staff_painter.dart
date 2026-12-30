@@ -802,8 +802,10 @@ class GrandStaffPainter extends CustomPainter {
   /// staff that reaches further left (an accidental or a centred rest), because
   /// one line crosses every staff.
   ///
-  /// Everything else that takes no time (a dynamic, a grace note) stays between
-  /// the two barlines it was engraved between, its ink clear of the first.
+  /// A sign or grace note before a downbeat keeps its engraved distance to it
+  /// (see [_signsBeforeDownbeats]). Everything else that takes no time (a
+  /// dynamic) stays between the two barlines it was engraved between, its ink
+  /// clear of the first.
   double Function(int staff, PositionedElement pe) _timedPlacement(
     List<_StaffLayout> layouts,
     List<List<({double onset, double x})>> timed,
@@ -822,8 +824,20 @@ class GrandStaffPainter extends CustomPainter {
           if (_isEvent(pe.element)) _onsetKey(pe.onset),
     };
     final leftExtents = <double, double>{};
+    final leadsInto = Map<PositionedElement, PositionedElement>.identity();
     for (final layout in layouts) {
+      leadsInto.addAll(_signsBeforeDownbeats(layout.elements));
       for (final pe in layout.elements) {
+        final note = leadsInto[pe];
+        if (note != null) {
+          // The sign keeps its engraved distance to the note, so the barline
+          // has to clear that much more.
+          final extent = note.position.dx -
+              pe.position.dx +
+              layout.engine.elementLeftExtent(pe.element);
+          final key = _onsetKey(pe.onset);
+          if (extent > (leftExtents[key] ?? 0.0)) leftExtents[key] = extent;
+        }
         if (!_isEvent(pe.element)) continue;
         final extent = [
           layout.engine.elementLeftExtent(pe.element),
@@ -869,6 +883,10 @@ class GrandStaffPainter extends CustomPainter {
       if (element is Barline) return barlineX(s, pe);
       var x = remapped(s, pe);
       if (_isEvent(element)) return x;
+      final note = leadsInto[pe];
+      if (note != null) {
+        return remapped(s, note) - (note.position.dx - pe.position.dx);
+      }
       final ink = _centredInk(element);
       PositionedElement? previous;
       for (final bar in barlines[s]) {
@@ -888,6 +906,37 @@ class GrandStaffPainter extends CustomPainter {
       }
       return x;
     };
+  }
+
+  /// The key signatures, time signatures, clefs and grace notes engraved
+  /// between a barline and its downbeat, each mapped to the event it leads
+  /// into. They take no time, so the time grid gives them no room of their own.
+  Map<PositionedElement, PositionedElement> _signsBeforeDownbeats(
+    List<PositionedElement> elements,
+  ) {
+    final leads = Map<PositionedElement, PositionedElement>.identity();
+    final pending = <PositionedElement>[];
+    var afterBarline = false;
+    for (final pe in elements) {
+      final e = pe.element;
+      if (e is Barline) {
+        afterBarline = true;
+        pending.clear();
+      } else if (_isEvent(e)) {
+        for (final sign in pending) {
+          if (_onsetKey(sign.onset) == _onsetKey(pe.onset)) leads[sign] = pe;
+        }
+        pending.clear();
+        afterBarline = false;
+      } else if (afterBarline &&
+          (e is KeySignature ||
+              e is TimeSignature ||
+              e is Clef ||
+              (e is Note && e.isGraceNote))) {
+        pending.add(pe);
+      }
+    }
+    return leads;
   }
 
   /// How far the ornaments centred over [element] reach left of its origin.

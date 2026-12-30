@@ -897,8 +897,18 @@ void main() {
       in ornamentedDownbeats().entries) {
     test('the painted barline clears the downbeat ink: $name', () {
       final downbeat = make();
-      final p = single([downbeat, n('G', 5, DurationType.half)]);
+      // A whole note first: an ornament this wide leaves no room on the time
+      // grid after a quarter.
+      final p = single([downbeat, n('G', 5, DurationType.half)],
+          firstBar: [n('C', 5, DurationType.whole)]);
       expectNoInkCrossed(p);
+      // And the system did adopt the time grid: the whole note gets twice the
+      // half note's room, which engraved spacing never gives it.
+      final xs = [
+        for (final e in p.alignedSystem(0).first)
+          if (e.element is Note || e.element is Chord) e.position.dx,
+      ];
+      expect(xs[1] - xs[0], closeTo(2 * (xs[2] - xs[1]), 0.01));
       // Ink wholly left of the line crosses nothing but is in the wrong bar.
       final top = p.alignedSystem(0).first;
       final bar = top.firstWhere((e) => e.element is Barline);
@@ -909,6 +919,90 @@ void main() {
         expect(left, greaterThan(bar.position.dx + thin / 2));
       }
     });
+  }
+
+  /// What is engraved between a barline and its downbeat and takes no time.
+  Map<String, List<MusicalElement> Function()> downbeatSigns() => {
+        'key signature': () => [KeySignature(3)],
+        'time signature': () =>
+            [TimeSignature(numerator: 2, denominator: 2)],
+        'clef': () => [Clef(clefType: ClefType.bass)],
+        'grace note': () => [
+              Note(
+                  pitch: const Pitch(step: 'F', octave: 5),
+                  duration: const MusicDuration(DurationType.eighth),
+                  isGraceNote: true),
+            ],
+        'clef, key and time signature': () => [
+              Clef(clefType: ClefType.bass),
+              KeySignature(3),
+              TimeSignature(numerator: 2, denominator: 2),
+            ],
+      };
+
+  for (final MapEntry(key: name, value: make) in downbeatSigns().entries) {
+    for (final staff in [0, 1]) {
+      test('a $name before the downbeat keeps its distance to it, '
+          'staff $staff', () {
+        GrandStaffPainter build(bool proportional) {
+          List<Measure> part(ClefType clef, String step, int octave,
+                  List<MusicalElement> signs) =>
+              [
+                // Long enough to leave room for every sign on the time grid.
+                bar(first: true, clef: clef, [
+                  n(step, octave, DurationType.whole),
+                ]),
+                bar([...signs, ...quarters(step, octave)]),
+              ];
+          return paint(
+            part(ClefType.treble, 'C', 5, staff == 0 ? make() : []),
+            part(ClefType.bass, 'C', 3, staff == 1 ? make() : []),
+            proportional: proportional,
+            width: 4000,
+          );
+        }
+
+        // The signs of the second bar, and the note they lead into.
+        ({List<double> signs, double note, double barline}) downbeat(
+            GrandStaffPainter p) {
+          final elements = p.alignedSystem(0)[staff];
+          final top = p.alignedSystem(0).first;
+          final line = top.firstWhere((e) => e.element is Barline);
+          final count = make().length;
+          final onset = elements
+              .firstWhere((e) =>
+                  e.element is Note &&
+                  !(e.element as Note).isGraceNote &&
+                  e.onset == line.onset)
+              .position
+              .dx;
+          final at = elements.indexWhere((e) =>
+              e.element is Note &&
+              !(e.element as Note).isGraceNote &&
+              e.onset == line.onset);
+          return (
+            signs: [
+              for (final e in elements.sublist(at - count, at)) e.position.dx
+            ],
+            note: onset,
+            barline: line.position.dx,
+          );
+        }
+
+        final on = downbeat(build(true));
+        final off = downbeat(build(false));
+        // The system did adopt the time grid.
+        expect(allXs(build(true)), isNot(allXs(build(false))));
+        final thin =
+            metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
+        for (var i = 0; i < on.signs.length; i++) {
+          expect(on.note - on.signs[i], closeTo(off.note - off.signs[i], 0.01),
+              reason: 'sign $i to note');
+          expect(on.signs[i], greaterThan(on.barline + thin / 2),
+              reason: 'sign $i right of the barline');
+        }
+      });
+    }
   }
 
   // The reaches the painter reserves for arpeggios are a fit to Bravura's
