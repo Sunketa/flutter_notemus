@@ -7,10 +7,14 @@
 // room), so a playhead that follows engraved notes changes speed at every
 // note of a different length.
 
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_notemus/flutter_notemus.dart';
+
+import '../support/ink_probe.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -18,6 +22,11 @@ void main() {
   setUpAll(() async {
     metadata = SmuflMetadata();
     await metadata.load();
+    // The pixel-measuring test needs the real glyphs, not Ahem.
+    final bytes = await File('assets/smufl/Bravura.otf').readAsBytes();
+    await (FontLoader('packages/flutter_notemus/Bravura')
+          ..addFont(Future.value(ByteData.view(bytes.buffer))))
+        .load();
   });
 
   const ss = 12.0;
@@ -511,9 +520,84 @@ void main() {
     };
   }
 
+  /// Leftmost and middle notehead offsets of a chord, in px: a stem-down
+  /// second puts the lower note 1.04 noteheads left of the others. The chords
+  /// here hold at most one second, all above the middle line when they do.
+  ({double min, double mid}) cluster(Chord chord) {
+    final steps = [
+      for (final note in chord.notes)
+        note.pitch.octave * 7 + 'CDEFGAB'.indexOf(note.pitch.step),
+    ]..sort();
+    final second = [
+      for (var i = 1; i < steps.length; i++) steps[i] - steps[i - 1],
+    ].contains(1);
+    final head = metadata
+        .getGlyphInfo(chord.duration.type.glyphName)!
+        .boundingBox!;
+    final min = second ? -1.04 * head.width * ss : 0.0;
+    return (min: min, mid: min / 2);
+  }
+
+  /// The bands of the fermata, mordent, grace note and arpeggio of a note or chord at
+  /// [x], from the renderer's offsets.
+  List<(double, double)> ornamentBands(MusicalElement element, double x) {
+    final note = element is Note ? element : null;
+    final chord = element is Chord ? element : null;
+    final ornaments = note?.ornaments ?? chord!.ornaments;
+    final type = note?.duration.type ?? chord!.duration.type;
+    final head = metadata.getGlyphInfo(type.glyphName)!.boundingBox!;
+    final offsets = chord == null ? (min: 0.0, mid: 0.0) : cluster(chord);
+    final centre =
+        x + (head.bBoxSwX + head.bBoxNeX) / 2 * ss + offsets.mid;
+    final bands = <(double, double)>[];
+    for (final ornament in ornaments) {
+      if (ornament.type == OrnamentType.fermata ||
+          ornament.type == OrnamentType.mordent) {
+        // Drawn with its bbox centre on the notehead centre, offset in full
+        // staff spaces while the glyph itself is scaled.
+        final box = metadata
+            .getGlyphInfo(ornament.type == OrnamentType.fermata
+                ? 'fermataAbove'
+                : 'ornamentMordent')!
+            .boundingBox!;
+        final origin = centre - box.centerX * ss;
+        final size = chord == null ? 0.85 : 0.9;
+        bands.add((
+          origin + box.bBoxSwX * size * ss,
+          origin + box.bBoxNeX * size * ss,
+        ));
+      } else if (ornament.type == OrnamentType.acciaccatura) {
+        // The same quirk: centred in full staff spaces, painted at 0.6.
+        final box = metadata
+            .getGlyphInfo('graceNoteAcciaccaturaStemUp')!
+            .boundingBox!;
+        final accidental = note != null
+            ? note.pitch.accidentalType != null
+            : chord!.notes.any((n) => n.pitch.accidentalType != null);
+        final origin =
+            centre - (accidental ? 2.8 : 1.5) * ss - box.centerX * ss;
+        bands.add((
+          origin + box.bBoxSwX * 0.6 * ss,
+          origin + box.bBoxNeX * 0.6 * ss,
+        ));
+      } else if (ornament.type == OrnamentType.arpeggio) {
+        // Rotated, so the box height is the horizontal extent, and the ink is
+        // centred 0.4 staff spaces left of the anchor.
+        final box =
+            metadata.getGlyphInfo('wiggleArpeggiatoUp')!.boundingBox!;
+        final anchor = chord == null ? centre : x + offsets.min;
+        bands.add((
+          anchor - (0.4 + box.height / 2) * ss,
+          anchor - (0.4 - box.height / 2) * ss,
+        ));
+      }
+    }
+    return bands;
+  }
+
   /// The horizontal bands of ink painted for [e]: noteheads and accidentals
-  /// are drawn from their origin, rests and dynamics are centred on it, and a
-  /// fermata is centred on the notehead at 0.85 size.
+  /// are drawn from their origin, rests and dynamics are centred on it, and
+  /// ornaments are placed as in [ornamentBands].
   ///
   /// Text (expression, tempo, lyrics) is not listed: tests render it in the
   /// Ahem font, so its geometry here is not what a reader sees. Text geometry
@@ -536,18 +620,16 @@ void main() {
         final origin = x + (-(box.width + 0.25) + (cutOut > 0 ? cutOut : 0)) * ss;
         bands.add((origin + box.bBoxSwX * ss, origin + box.bBoxNeX * ss));
       }
-      if (element.ornaments.any((o) => o.type == OrnamentType.fermata)) {
-        // Drawn with its bbox centre on the notehead centre, offset in full
-        // staff spaces while the glyph itself is scaled to 0.85.
-        final fermata = metadata.getGlyphInfo('fermataAbove')!.boundingBox!;
-        final origin =
-            x + ((head.bBoxSwX + head.bBoxNeX) / 2 - fermata.centerX) * ss;
-        bands.add((
-          origin + fermata.bBoxSwX * 0.85 * ss,
-          origin + fermata.bBoxNeX * 0.85 * ss,
-        ));
-      }
-      return bands;
+      return bands..addAll(ornamentBands(element, x));
+    }
+    if (element is Chord) {
+      final head = metadata
+          .getGlyphInfo(element.duration.type.glyphName)!
+          .boundingBox!;
+      return [
+        (x + cluster(element).min + head.bBoxSwX * ss, x + head.bBoxNeX * ss),
+        ...ornamentBands(element, x),
+      ];
     }
     if (element is Rest) {
       final box = metadata
@@ -772,4 +854,116 @@ void main() {
     expectDrawnBarlineClears(p, 0);
     expectNoInkCrossed(p);
   });
+
+  List<Ornament> ornament(OrnamentType type) => [Ornament(type: type)];
+
+  Note graced({double alter = 0, AccidentalType? accidentalType}) => Note(
+        pitch: Pitch(
+            step: 'F',
+            octave: 5,
+            alter: alter,
+            accidentalType: accidentalType),
+        duration: const MusicDuration(DurationType.half),
+        ornaments: ornament(OrnamentType.acciaccatura),
+      );
+
+  Chord chord(List<String> steps, OrnamentType type) => Chord(
+        notes: [for (final s in steps) n(s, 5, DurationType.half)],
+        duration: const MusicDuration(DurationType.half),
+        ornaments: ornament(type),
+      );
+
+  /// Downbeats whose grace note, arpeggio or cluster-anchored ornament reaches
+  /// left of the element's origin.
+  Map<String, MusicalElement Function()> ornamentedDownbeats() => {
+        // Crossed nothing before the grace was measured, but only because
+        // all of it sat left of the line, in the previous bar.
+        'grace, no accidental': () => graced(),
+        'grace, altered': () => graced(alter: 1),
+        'grace, written accidental': () =>
+            graced(alter: 1, accidentalType: AccidentalType.sharp),
+        'grace, stem-down cluster': () =>
+            chord(['C', 'D', 'G'], OrnamentType.acciaccatura),
+        'arpeggio, chord': () =>
+            chord(['C', 'E', 'G'], OrnamentType.arpeggio),
+        'arpeggio, stem-down cluster': () =>
+            chord(['C', 'D', 'G'], OrnamentType.arpeggio),
+        // Wide enough to reach past the cluster's own displaced notehead.
+        'mordent, stem-down cluster': () =>
+            chord(['C', 'D', 'G'], OrnamentType.mordent),
+      };
+
+  for (final MapEntry(key: name, value: make)
+      in ornamentedDownbeats().entries) {
+    test('the painted barline clears the downbeat ink: $name', () {
+      final downbeat = make();
+      final p = single([downbeat, n('G', 5, DurationType.half)]);
+      expectNoInkCrossed(p);
+      // Ink wholly left of the line crosses nothing but is in the wrong bar.
+      final top = p.alignedSystem(0).first;
+      final bar = top.firstWhere((e) => e.element is Barline);
+      final thin =
+          metadata.getEngravingDefault('thinBarlineThickness', 0.16) * ss;
+      final at = top.firstWhere((e) => e.element == downbeat);
+      for (final (left, _) in inkBands(at)) {
+        expect(left, greaterThan(bar.position.dx + thin / 2));
+      }
+    });
+  }
+
+  // The reaches the painter reserves for arpeggios are a fit to Bravura's
+  // metrics, so this reads the raster: a font that breaks the fit fails here.
+  test('the painted barline clears the rasterised ornament ink', () async {
+    const big = 80.0;
+    Staff staff(List<MusicalElement> body) =>
+        Staff(measures: [bar(first: true, body)]);
+    for (final MapEntry(key: name, value: make)
+        in ornamentedDownbeats().entries) {
+      // Grace notes and arpeggios carry the font fit, and sit at note height;
+      // the rasteriser crops an ornament drawn over this staff.
+      if (name.startsWith('mordent')) continue;
+      final element = make();
+      final image = await rasterise(staff([element]), metadata,
+          width: 1600, staffSpace: big);
+      final origin = LayoutEngine(staff([element]),
+              availableWidth: 1600, staffSpace: big, metadata: metadata)
+          .layout()
+          .firstWhere((e) => e.element == element)
+          .position
+          .dx;
+      // The leftmost column the ornament adds.
+      final bare = make();
+      (bare is Note ? bare.ornaments : (bare as Chord).ornaments).clear();
+      final without = await rasterise(staff([bare]), metadata,
+          width: 1600, staffSpace: big);
+      final left = Iterable<int>.generate(image.width).firstWhere(
+          (x) => Iterable<int>.generate(image.height)
+              .any((y) => image.dark(x, y) && !without.dark(x, y)),
+          orElse: () => fail('$name adds no ink'));
+
+      final downbeat = make();
+      final top = GrandStaffPainter(
+        staffGroup: StaffGroup(bracket: BracketType.brace, staves: [
+          Staff(measures: [
+            bar(first: true, quarters('C', 5)),
+            bar([downbeat, n('G', 5, DurationType.half)]),
+          ]),
+        ]),
+        staffSpace: big,
+        metadata: metadata,
+        availableWidth: 100000,
+        theme: const MusicScoreTheme(),
+        proportionalSpacing: true,
+        measuresPerSystem: 2,
+      ).alignedSystem(0).first;
+      final line =
+          top.firstWhere((e) => e.element is Barline).position.dx +
+              metadata.getEngravingDefault('thinBarlineThickness', 0.16) *
+                  big /
+                  2;
+      final at = top.firstWhere((e) => e.element == downbeat).position.dx;
+      expect(at - line, greaterThan(origin - left), reason: name);
+    }
+  });
+
 }

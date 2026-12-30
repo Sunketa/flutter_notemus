@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../../core/core.dart'; // 🆕 Tipos do core
 import '../grace_note_geometry.dart';
+import '../../smufl/smufl_metadata_loader.dart';
 import '../../theme/music_score_theme.dart';
 import 'base_glyph_renderer.dart';
 import '../staff_position_calculator.dart';
@@ -15,6 +16,24 @@ class OrnamentRenderer extends BaseGlyphRenderer {
 
   /// Size, as a fraction of the glyph size, of an ornament over a chord.
   static const double chordOrnamentScale = 0.9;
+
+  /// Clearance, in staff spaces, between an arpeggio's anchor and its sign.
+  static const double arpeggioGap = 0.4;
+
+  static const String _arpeggioGlyph = 'wiggleArpeggiatoUp';
+
+  /// How far an arpeggio's ink reaches left of the anchor [_renderArpeggio] is
+  /// given (the notehead centre of a note, the leftmost notehead origin of a
+  /// chord), in staff spaces. The sign is rotated, so half the glyph's HEIGHT
+  /// is its horizontal half-extent.
+  ///
+  /// This is an empirical fit for Bravura, not a structural identity: the ink
+  /// lands there only because the glyph's width and vertical box happen to
+  /// cancel the text ascent in [_renderArpeggio]'s offsets. Another SMuFL font,
+  /// or a change to that placement, has to be re-measured.
+  static double arpeggioLeftReach(SmuflMetadata metadata) =>
+      arpeggioGap +
+      (metadata.getGlyphBoundingBox(_arpeggioGlyph)?.height.abs() ?? 0.0) / 2;
 
   final MusicScoreTheme theme;
   final double staffLineThickness;
@@ -56,7 +75,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
       final ornamentSize = isGraceNote
-          ? glyphSize * 0.6
+          ? graceGlyphSize(glyphSize)
           : glyphSize * noteOrnamentScale;
       final noteStemUp = _resolveStemUp(note, staffPosition, voiceNumber);
 
@@ -158,7 +177,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
 
       final isGraceNote = _isGraceNoteOrnament(ornament.type);
       final ornamentSize = isGraceNote
-          ? glyphSize * 0.6
+          ? graceGlyphSize(glyphSize)
           : glyphSize * chordOrnamentScale;
 
       if (isGraceNote) {
@@ -254,7 +273,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
     double bottomY,
     double topY,
   ) {
-    const glyphName = 'wiggleArpeggiatoUp';
+    const glyphName = _arpeggioGlyph;
 
     // wiggleArpeggiatoUp and a tile HORIZONTAL no Bravura (~1.3 SS x 0.476 SS).
     // For arpejo vertical, rotacionamos -90 graus in torno of the centre de each tile.
@@ -288,7 +307,7 @@ class OrnamentRenderer extends BaseGlyphRenderer {
 
     // Clearance from the chord's left edge. 0.03 staff spaces was not a gap,
     // it was a rounding error.
-    final gap = coordinates.staffSpace * 0.4;
+    final gap = coordinates.staffSpace * arpeggioGap;
 
     // [chordPos].dx is the chord's LEFT DRAWING EDGE, not a notehead centre.
     // It used to be a centre — `minCenterX` for a chord — and that value sits

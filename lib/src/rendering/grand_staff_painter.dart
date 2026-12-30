@@ -17,6 +17,7 @@ import '../layout/onset_grid.dart';
 import '../layout/layout_engine.dart';
 import '../smufl/smufl_metadata_loader.dart';
 import '../theme/music_score_theme.dart';
+import 'grace_note_geometry.dart';
 import 'renderers/bracket_renderer.dart';
 import 'renderers/ornament_renderer.dart';
 import 'renderers/symbol_and_text_renderer.dart';
@@ -824,9 +825,11 @@ class GrandStaffPainter extends CustomPainter {
     for (final layout in layouts) {
       for (final pe in layout.elements) {
         if (!_isEvent(pe.element)) continue;
-        var extent = layout.engine.elementLeftExtent(pe.element);
-        final ornament = _ornamentLeftInk(pe.element);
-        if (ornament > extent) extent = ornament;
+        final extent = [
+          layout.engine.elementLeftExtent(pe.element),
+          _ornamentLeftInk(pe.element, layout.engine),
+          _prefixOrnamentLeftInk(pe.element, layout.engine),
+        ].reduce(math.max);
         final key = _onsetKey(pe.onset);
         if (extent > (leftExtents[key] ?? 0.0)) leftExtents[key] = extent;
       }
@@ -887,15 +890,17 @@ class GrandStaffPainter extends CustomPainter {
     };
   }
 
-  /// How far the ornaments of [element] reach left of its origin. They are
-  /// centred on the notehead (on the origin itself for a rest), so a wide one
-  /// such as a fermata starts before the note it belongs to, which
-  /// [LayoutEngine.elementLeftExtent] does not count. Grace notes and
-  /// arpeggios are placed differently and are not covered here.
-  double _ornamentLeftInk(MusicalElement element) {
+  /// How far the ornaments centred over [element] reach left of its origin.
+  /// They are centred on the notehead, or the middle of a chord's noteheads (on
+  /// the origin itself for a rest), so a wide one such as a fermata starts
+  /// before the note it belongs to, which [LayoutEngine.elementLeftExtent] does
+  /// not count. Grace notes and arpeggios are written before the note instead:
+  /// see [_prefixOrnamentLeftInk].
+  double _ornamentLeftInk(MusicalElement element, LayoutEngine engine) {
     final List<Ornament> ornaments;
     DurationType? head;
     var size = OrnamentRenderer.noteOrnamentScale;
+    var clusterMid = 0.0;
     if (element is Note) {
       ornaments = element.ornaments;
       head = element.duration.type;
@@ -903,14 +908,13 @@ class GrandStaffPainter extends CustomPainter {
       ornaments = element.ornaments;
       head = element.duration.type;
       size = OrnamentRenderer.chordOrnamentScale;
+      clusterMid = engine.chordClusterOffsets(element).mid;
     } else if (element is Rest) {
       ornaments = element.ornaments;
     } else {
       return 0.0;
     }
-    final headCentre = head == null
-        ? 0.0
-        : metadata.getGlyphInfo(head.glyphName)?.boundingBox?.centerX ?? 0.0;
+    final headCentre = head == null ? 0.0 : _headCentre(head);
     var left = 0.0;
     for (final ornament in ornaments) {
       if (ornament.type == OrnamentType.arpeggio ||
@@ -926,8 +930,64 @@ class GrandStaffPainter extends CustomPainter {
       if (box == null) continue;
       // The renderer offsets by the unscaled bbox centre, then paints at
       // [size].
-      final ink = (box.centerX - box.bBoxSwX * size - headCentre) * staffSpace;
+      final ink =
+          (box.centerX - box.bBoxSwX * size - headCentre) * staffSpace -
+              clusterMid;
       if (ink > left) left = ink;
+    }
+    return left;
+  }
+
+  /// The centre of [head]'s notehead right of its origin, in staff spaces.
+  double _headCentre(DurationType head) =>
+      metadata.getGlyphInfo(head.glyphName)?.boundingBox?.centerX ?? 0.0;
+
+  /// How far the grace note or arpeggio written before [element] reaches left
+  /// of its origin, or 0.0 when it has neither.
+  double _prefixOrnamentLeftInk(MusicalElement element, LayoutEngine engine) {
+    final List<Ornament> ornaments;
+    final DurationType head;
+    final bool hasAccidental;
+    // Where the renderer anchors each, from the element's origin.
+    final double graceAnchor;
+    final double arpeggioAnchor;
+    if (element is Note) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      // The renderer's test for the wider lead, which is not the layout's test
+      // for drawing an accidental.
+      hasAccidental = element.pitch.accidentalType != null;
+      graceAnchor = arpeggioAnchor = _headCentre(head) * staffSpace;
+    } else if (element is Chord) {
+      ornaments = element.ornaments;
+      head = element.duration.type;
+      hasAccidental =
+          element.notes.any((n) => n.pitch.accidentalType != null);
+      final cluster = engine.chordClusterOffsets(element);
+      graceAnchor = _headCentre(head) * staffSpace + cluster.mid;
+      arpeggioAnchor = cluster.min;
+    } else {
+      return 0.0;
+    }
+    var left = 0.0;
+    final graceName = resolveGraceGlyphNameFromOrnaments(ornaments);
+    final grace = graceName == null
+        ? null
+        : metadata.getGlyphInfo(graceName)?.boundingBox;
+    if (grace != null) {
+      // The renderer centres the glyph using the full staff space, while its
+      // ink is painted at [graceGlyphScale], hence the two scales.
+      left = math.max(
+          left,
+          graceLead(hasAccidental: hasAccidental, staffSpace: staffSpace) +
+              (grace.centerX - grace.bBoxSwX * graceGlyphScale) * staffSpace -
+              graceAnchor);
+    }
+    if (ornaments.any((o) => o.type == OrnamentType.arpeggio)) {
+      left = math.max(
+          left,
+          OrnamentRenderer.arpeggioLeftReach(metadata) * staffSpace -
+              arpeggioAnchor);
     }
     return left;
   }
